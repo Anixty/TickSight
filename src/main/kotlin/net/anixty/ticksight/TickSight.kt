@@ -21,6 +21,9 @@ import net.anixty.ticksight.net.S2CPacket
 import net.anixty.ticksight.server.TICKSIGHT_COMMAND
 import net.anixty.ticksight.server.Profiler
 import net.anixty.ticksight.server.ServerSettings
+import net.anixty.ticksight.server.startSettingsWatch
+import net.anixty.ticksight.server.pollSettingsWatch
+import net.anixty.ticksight.server.stopSettingsWatch
 import org.apache.logging.log4j.LogManager
 import org.apache.logging.log4j.Logger
 
@@ -39,6 +42,13 @@ object TickSight {
     private val profiler = lazy(::Profiler)
     private var startedServer: MinecraftServer? = null
     val PROFILER: Profiler by profiler
+    @JvmStatic
+    fun prepareBeforeListen(server: DedicatedServer) {
+        ServerSettings.agentPrepareOnStart.mode?.let { PROFILER.prepareOnStart(server, it) }
+    }
+    internal fun samplingSettingsChanged() {
+        if (profiler.isInitialized()) PROFILER.samplingSettingsChanged()
+    }
     internal var handleClientPacket: (S2CPacket) -> Unit = {}
 
     fun hasPermission(player: Player): Boolean {
@@ -96,6 +106,7 @@ object TickSight {
         CHANNEL.register { packet: S2CPacket.Availability, _ -> handleClientPacket(packet) }
 
         TickEvent.SERVER_PRE.register { server ->
+            if (startedServer === server) pollSettingsWatch()
             if (profiler.isInitialized()) PROFILER.beforeTick(server)
         }
 
@@ -106,11 +117,16 @@ object TickSight {
         LifecycleEvent.SERVER_STARTED.register { server ->
             if (startedServer === server) return@register
             startedServer = server
-            ServerSettings.agentPrepareOnStart.mode?.let { PROFILER.prepareOnStart(server, it) }
+            startSettingsWatch()
+            if (server !is DedicatedServer)
+                ServerSettings.agentPrepareOnStart.mode?.let { PROFILER.prepareOnStart(server, it) }
         }
 
         LifecycleEvent.SERVER_STOPPING.register { server ->
-            if (startedServer === server) startedServer = null
+            if (startedServer === server) {
+                stopSettingsWatch()
+                startedServer = null
+            }
             if (profiler.isInitialized()) PROFILER.cancel(jvmExit = server is DedicatedServer)
         }
 

@@ -62,6 +62,8 @@ public final class LocationRecorder {
         }
     }
 
+    public record Limits(long hardTickNanos, long memoryBytes, long heapReserveBytes) {}
+
     public interface Bridge {
         Point locate(int kind, Object receiver, Object first, Object second, Object world);
         default Point locateLookup(int kind, Object receiver, Object first, Object second, Object state,
@@ -72,6 +74,7 @@ public final class LocationRecorder {
         default boolean mayBeReceiver(Object receiver) { return true; }
         default boolean sameReceiverPoint(Object receiver, Point point) { return false; }
         boolean isServer(Object receiver);
+        default Limits windowLimits(Limits previous) { return previous; }
         void tickStarted(int number, long millis, long nanos);
         void tickEnded();
     }
@@ -84,8 +87,14 @@ public final class LocationRecorder {
     public record Origin(Point point, int tasks) {}
     public record Window(int tick, boolean betweenTicks, boolean partial, long elapsedNanos,
                          List<Work> work, List<Origin> origins) {}
+    public record MemoryCutoff(long reservedBytes, long requestedBytes, long limitBytes) {}
     public record Report(List<Window> windows, String cutoff, int skippedClasses, List<String> hooks,
-                         List<String> phases, int handlerOverflow, int uninstrumentedReceiverTypes) {}
+                         List<String> phases, int handlerOverflow, int uninstrumentedReceiverTypes, MemoryCutoff memoryCutoff) {
+        public Report(List<Window> windows, String cutoff, int skippedClasses, List<String> hooks,
+                      List<String> phases, int handlerOverflow, int uninstrumentedReceiverTypes) {
+            this(windows, cutoff, skippedClasses, hooks, phases, handlerOverflow, uninstrumentedReceiverTypes, null);
+        }
+    }
 
     static final class Binding {
         private Point point;
@@ -241,9 +250,7 @@ public final class LocationRecorder {
     private boolean prepared;
     private final Thread owner = Thread.currentThread();
     private final Bridge bridge;
-    private final long hardLimit;
-    private final long memoryLimit;
-    private final long heapReserve;
+    private Limits limits;
     private final ArrayDeque<Frame> scopes = new ArrayDeque<>();
     private final ArrayList<MutableWindow> finished = new ArrayList<>();
     private Map<Object, WorkKey> workKeys = new HashMap<>();
@@ -257,6 +264,7 @@ public final class LocationRecorder {
     private final long capture = CAPTURES.incrementAndGet();
     private long nextToken = capture << 32;
     private long estimatedBytes;
+    private MemoryCutoff memoryCutoff;
     private long workSamples;
     private int distinctWorkKeys;
     private int taskCapacityCharged;
@@ -267,9 +275,7 @@ public final class LocationRecorder {
 
     public LocationRecorder(Bridge bridge, long hardLimit, long memoryLimit, long heapReserve) {
         this.bridge = bridge;
-        this.hardLimit = hardLimit;
-        this.memoryLimit = memoryLimit;
-        this.heapReserve = heapReserve;
+        this.limits = new Limits(hardLimit, memoryLimit, heapReserve);
         session = new AgentSession(false, true, memoryLimit);
     }
 
@@ -283,16 +289,21 @@ public final class LocationRecorder {
     }
 
     public void use(PreparedAgent agent) {
+        if (watchdog != null) throw new IllegalStateException("Locations capture already started");
         AgentSession prepared = agent.session();
         if (!prepared.instrumentLocations) throw new IllegalArgumentException("Locations were not prepared");
         session = prepared;
         this.prepared = true;
     }
 
+    /** Kept for existing callers. Refresh a retained preparation before activating the recorder. */
+    @Deprecated
+    public void use(PreparedAgent agent, boolean allowNewHooks) { use(agent); }
+
     public void cancelInstall() { session.cancelInstall(); }
 
     public void activate() {
-        session.recordingWindow(true, false);
+        session.recordingWindow(true, false, prepared);
         recording = this;
         CaptureGate.activate(false);
         watchdog = Executors.newSingleThreadScheduledExecutor(task -> {
@@ -312,8 +323,8 @@ public final class LocationRecorder {
         synchronized (this) {
             if (window != null && cutoff == null) {
                 long now = System.nanoTime();
-                if (now - window.start >= hardLimit) freeze("hard_tick_time", window.start + hardLimit);
-                else if (heapAvailable() < heapReserve) freeze("heap", now);
+                if (now - window.start >= limits.hardTickNanos) freeze("hard_tick_time", window.start + limits.hardTickNanos);
+                else if (heapAvailable() < limits.heapReserveBytes) freeze("heap", now);
                 else {
                     Frame frame = scopes.peek();
                     if (frame != null && frame.phase() != null && frame.phase().handler() != null) {
@@ -391,7 +402,8 @@ public final class LocationRecorder {
     public AgentSession.LateClasses lateClasses() { return session.lateClasses(); }
 
     private boolean reserve(long bytes, long now) {
-        if (bytes > memoryLimit - estimatedBytes) {
+        if (bytes > limits.memoryBytes - estimatedBytes) {
+            if (cutoff == null) memoryCutoff = new MemoryCutoff(estimatedBytes, bytes, limits.memoryBytes);
             freeze("memory", now);
             return false;
         }
@@ -416,7 +428,7 @@ public final class LocationRecorder {
             if (session.transformer().hasHook(kind)) phases.add(PhaseTrace.phase(kind));
         }
         return new Report(List.copyOf(result), cutoff, session.transformer().skippedClasses(),
-                session.transformer().hooks(), List.copyOf(phases), phaseTrace.overflow(), uninstrumentedReceiverTypes);
+                session.transformer().hooks(), List.copyOf(phases), phaseTrace.overflow(), uninstrumentedReceiverTypes, memoryCutoff);
     }
 
     private static Point point(Object place) {
@@ -479,16 +491,12 @@ public final class LocationRecorder {
     long open(int kind, Object receiver, Object first, Object second, String operation, long nanos) {
         if (kind == SERVER_TICK) {
             if (!bridge.isServer(receiver) || window != null) return 0;
-            if (!reserve(768, nanos)) return 0;
-            window = new MutableWindow(finished.size(), ++tick, false, nanos);
+            if (!beginWindow(false, nanos)) return 0;
             return push(null, kind, nanos);
         }
         if (kind == TASK) {
             if (!bridge.isServer(receiver) || scopes.peek() != null && scopes.peek().kind() == TASK) return 0;
-            if (window == null) {
-                if (!reserve(768, nanos)) return 0;
-                window = new MutableWindow(finished.size(), tick, true, nanos);
-            }
+            if (window == null && !beginWindow(true, nanos)) return 0;
             TaskOrigin origin = tasks.remove(first);
             Object source = origin == null ? null : origin.place();
             if (source != null) {
@@ -693,6 +701,21 @@ public final class LocationRecorder {
         return true;
     }
 
+    private boolean beginWindow(boolean betweenTicks, long now) {
+        Limits next = bridge.windowLimits(limits);
+        // Short windows may finish between watchdog polls. Check on first use and at every tick.
+        if ((!betweenTicks || finished.isEmpty() || next.heapReserveBytes != limits.heapReserveBytes)
+                && next.heapReserveBytes > 0 && heapAvailable() < next.heapReserveBytes) {
+            freeze("heap", now);
+            return false;
+        }
+        limits = next;
+        if (!reserve(768, now)) return false;
+        if (!betweenTicks) tick++;
+        window = new MutableWindow(finished.size(), tick, betweenTicks, now);
+        return true;
+    }
+
     private void endWindow(long now, boolean partial) {
         finishPromotionTime(window, now);
         flush(scopes.peek(), now);
@@ -703,8 +726,8 @@ public final class LocationRecorder {
     }
 
     private boolean expired(long now) {
-        if (window == null || now - window.start < hardLimit) return false;
-        freeze("hard_tick_time", window.start + hardLimit);
+        if (window == null || now - window.start < limits.hardTickNanos) return false;
+        freeze("hard_tick_time", window.start + limits.hardTickNanos);
         return true;
     }
 
@@ -801,7 +824,8 @@ public final class LocationRecorder {
             resolving = true;
         }
         try {
-            var promotion = session.promoteReceiver(type, spent, sample.start + hardLimit, () -> recording == this);
+            var promotion = session.promoteReceiver(type, spent, sample.start + limits.hardTickNanos,
+                    () -> recording == this, !prepared);
             synchronized (this) {
                 if (recording != this || window != sample) return false;
                 long now = System.nanoTime();

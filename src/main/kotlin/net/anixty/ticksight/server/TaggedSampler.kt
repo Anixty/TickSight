@@ -10,12 +10,8 @@ class TaggedSampler(
     private val thread: Thread,
     private val serverTraces: TraceMap,
     private val scoped: Boolean = false,
-    settings: ServerSettingsData = ServerSettings
+    private val settings: ServerSettingsData? = null
 ) : Runnable {
-    private val intervalNanos = (settings.traceInterval * NANOS_PER_MILLISECOND).roundToLong()
-    private val deviationNanos = (settings.deviation * NANOS_PER_MILLISECOND).roundToLong()
-        .coerceAtMost(intervalNanos - 1)
-
     override fun run() {
         val worker = Thread.currentThread()
         while (!worker.isInterrupted) {
@@ -31,14 +27,27 @@ class TaggedSampler(
                 }
             }
 
-            val jitter = if (deviationNanos == 0L) 0L else Random.nextLong(-deviationNanos, deviationNanos + 1)
-            var remaining = intervalNanos + jitter
-            val deadline = System.nanoTime() + remaining
-            while (remaining > 0 && !worker.isInterrupted) {
-                LockSupport.parkNanos(this, remaining)
-                // A park may return early. Wait out the remaining time unless interrupted.
-                remaining = deadline - System.nanoTime()
+            waitForNextSample(worker)
+        }
+    }
+
+    private fun waitForNextSample(worker: Thread) {
+        val started = System.nanoTime()
+        var intervalMs = -1.0
+        var deviationMs = -1.0
+        var delay = 0L
+        while (!worker.isInterrupted) {
+            val config = settings ?: ServerSettings
+            if (config.traceInterval != intervalMs || config.deviation != deviationMs) {
+                intervalMs = config.traceInterval
+                deviationMs = config.deviation
+                val interval = (intervalMs * NANOS_PER_MILLISECOND).roundToLong()
+                val deviation = (deviationMs * NANOS_PER_MILLISECOND).roundToLong().coerceAtMost(interval - 1)
+                delay = interval + if (deviation == 0L) 0 else Random.nextLong(-deviation, deviation + 1)
             }
+            val remaining = delay - (System.nanoTime() - started)
+            if (remaining <= 0) return
+            LockSupport.parkNanos(this, remaining)
         }
     }
 }

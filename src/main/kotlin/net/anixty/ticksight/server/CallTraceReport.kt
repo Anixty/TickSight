@@ -28,7 +28,8 @@ data class CallTraceReport(
     val memoryLimitMiB: Int? = null,
     val heapReserveMiB: Int? = null,
     val reservedBytes: Long? = null,
-    val lateClasses: LateClassCoverage? = null
+    val lateClasses: LateClassCoverage? = null,
+    val memoryLimitBytes: Long? = null
 ) {
     @Serializable
     data class Method(val className: String, val name: String, val descriptor: String)

@@ -71,13 +71,16 @@ internal fun recordingParameters(
         put("samplingIntervalNanos", interval)
         put("samplingDeviationNanos", deviation)
     }
-    if (calls != null) put("calls", buildJsonObject {
-        put("tickLimitMs", calls.limitMs)
-        put("maxRepeats", calls.maxRepeats)
-        put("hardTickLimitMs", calls.hardLimitMs)
-        put("memoryLimitMiB", calls.memoryLimitMiB)
-        put("heapReserveMiB", calls.heapReserveMiB)
-    })
+    if (calls != null) put("calls", callLimits(calls))
+}
+
+internal fun callLimits(calls: CallProfile) = buildJsonObject {
+    put("tickLimitMs", calls.limitMs)
+    put("maxRepeats", calls.maxRepeats)
+    put("hardTickLimitMs", calls.hardLimitMs)
+    put("memoryLimitMiB", calls.memoryLimitMiB)
+    put("memoryLimitBytes", calls.memoryLimitBytes)
+    put("heapReserveMiB", calls.heapReserveMiB)
 }
 
 /** Measurement settings only: access lists, endpoints and credentials stay in the config. */
@@ -92,13 +95,13 @@ internal fun measurementSettings(settings: ServerSettingsData): JsonObject = bui
     put("agentResetTickLag", settings.agentResetTickLag)
     put("callTraceMaxRepeats", settings.callTraceMaxRepeats)
     put("callTraceHardTickLimitMs", settings.callTraceHardTickLimitMs)
-    put("callTraceMemoryLimitMiB", settings.callTraceMemoryLimitMiB)
+    put("recordingMemoryLimitMiB", settings.recordingMemoryLimitMiB)
     put("callTraceHeapReserveMiB", settings.callTraceHeapReserveMiB)
 }
 
 internal fun getDiagnostics(owner: ProfileOwner, startTime: Long, duration: Long, snapshot: JsonObject): JsonObject {
     val systemReport = SystemReport()
-    val includeJvmArgs = snapshot["settings"]?.jsonObject?.get("includeJvmArgs")?.jsonPrimitive?.booleanOrNull == true
+    val includeJvmArgs = snapshot["settings"] != null && ServerSettings.includeJvmArgs
     // Free-form -D values and agent arguments can contain credentials or private endpoints.
     val flags = if (includeJvmArgs) safeJvmFlags(ManagementFactory.getRuntimeMXBean().inputArguments) else emptyList()
     systemReport.setDetail("JVM Flags", if (includeJvmArgs) flags.joinToString(" ").ifEmpty { "<none>" } + " (other arguments omitted)" else "<REDACTED>")
@@ -106,6 +109,7 @@ internal fun getDiagnostics(owner: ProfileOwner, startTime: Long, duration: Long
     return buildJsonObject {
         snapshot.forEach { (key, value) -> put(key, value) }
         put("jvmFlagsSanitized", true)
+        put("jvmFlagsIncluded", includeJvmArgs)
         put("owner", Json.encodeToJsonElement(owner))
         put("start", startTime)
         put("duration", duration)

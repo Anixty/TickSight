@@ -41,6 +41,7 @@ export interface LocationsReport {
   skippedClasses: number;
   uninstrumentedReceiverTypes?: number;
   cutoff?: string;
+  memoryCutoff?: { reservedBytes: number; requestedBytes: number; limitBytes: number };
   queuedFrom?: { tick: number; betweenTicks: boolean; dimension: string; x: number; y: number; z: number; tasks: number }[];
   lateClasses?: LateClassCoverage;
   phases?: {
@@ -179,6 +180,7 @@ export interface CallTrace {
   maxRepeats?: number;
   hardLimitMs?: number;
   memoryLimitMiB?: number;
+  memoryLimitBytes?: number;
   heapReserveMiB?: number;
   reservedBytes?: number;
   lateClasses?: LateClassCoverage;
@@ -261,6 +263,7 @@ export interface Diagnostics {
   exportedBy?: 'client';
   capturedAt?: number;
   jvmFlagsSanitized?: boolean;
+  jvmFlagsIncluded?: boolean;
   server?: ServerDiagnostics;
   settings?: {
     agentRetransformBudgetMsPerTick?: number;
@@ -272,11 +275,15 @@ export interface Diagnostics {
     callTraceTickLimitMs?: number;
     callTraceMaxRepeats?: number;
     callTraceHardTickLimitMs?: number;
+    recordingMemoryLimitMiB?: number;
     callTraceMemoryLimitMiB?: number;
     callTraceHeapReserveMiB?: number;
   };
+  settingsAtEnd?: Diagnostics['settings'];
   recording?: {
     agentPrepared?: 'calls' | 'locations' | 'all';
+    noNewHooks?: boolean;
+    fixedCaptureHooks?: boolean;
     agentRetransformBudgetMsPerTick?: number;
     agentResetTickLag?: boolean;
     agentPrepareThreads?: number;
@@ -298,6 +305,7 @@ export interface Diagnostics {
       maxRepeats?: number;
       hardTickLimitMs?: number;
       memoryLimitMiB?: number;
+      memoryLimitBytes?: number;
       heapReserveMiB?: number;
     };
   };

@@ -31,15 +31,18 @@ public final class CallRecorder {
     public record Stop(String reason, int tick, long elapsedNanos, long limit,
                        long reservedBytes, long memoryLimitBytes, long heapAvailableBytes,
                        long heapReserveBytes) {}
-    private record TickWindow(int number, long started) {}
+    public record Limits(long tickNanos, int maxRepeats, long hardTickNanos, long memoryBytes, long heapReserveBytes) {
+        public Limits {
+            if (tickNanos <= 0) throw new IllegalArgumentException("The call trace tick limit must be positive");
+            if (maxRepeats < -1) throw new IllegalArgumentException("The repeat limit must be -1 or nonnegative");
+            if (hardTickNanos <= 0 || memoryBytes <= 0 || heapReserveBytes < 0)
+                throw new IllegalArgumentException("Invalid call trace safety budget");
+        }
+    }
+    private record TickWindow(int number, long started, Limits limits) {}
 
     private final Thread owner = Thread.currentThread();
-    private final long limitNanos;
-    private final long firstDeadlineNanos;
-    private final int maxRepeats;
-    private final long hardLimitNanos;
-    private final long memoryLimitBytes;
-    private final long heapReserveBytes;
+    private Limits limits;
     private final AtomicReference<Stop> stopped = new AtomicReference<>();
     private final RecordedMethods methods = new RecordedMethods();
     private volatile long reservedBytes;
@@ -65,31 +68,30 @@ public final class CallRecorder {
 
     public CallRecorder(long limitNanos, int maxRepeats, long hardLimitNanos,
                         long memoryLimitBytes, long heapReserveBytes) {
-        if (limitNanos <= 0) throw new IllegalArgumentException("The call trace tick limit must be positive");
-        if (maxRepeats < -1) throw new IllegalArgumentException("The repeat limit must be -1 or nonnegative");
-        if (hardLimitNanos <= 0 || memoryLimitBytes <= 0 || heapReserveBytes < 0)
-            throw new IllegalArgumentException("Invalid call trace safety budget");
-        this.limitNanos = limitNanos;
-        // The soft limit is exclusive, the hard limit inclusive.
-        firstDeadlineNanos = Math.min(hardLimitNanos, limitNanos == Long.MAX_VALUE ? Long.MAX_VALUE : limitNanos + 1);
-        this.maxRepeats = maxRepeats;
-        this.hardLimitNanos = hardLimitNanos;
-        this.memoryLimitBytes = memoryLimitBytes;
-        this.heapReserveBytes = heapReserveBytes;
-        session = new AgentSession(true, false, memoryLimitBytes);
+        this(new Limits(limitNanos, maxRepeats, hardLimitNanos, memoryLimitBytes, heapReserveBytes));
+    }
+
+    public CallRecorder(Limits limits) {
+        this.limits = limits;
+        session = new AgentSession(true, false, limits.memoryBytes);
         this.paths = new Paths();
     }
 
     public static boolean isInstalled() { return !AgentSession.jvmShuttingDown() && AgentSession.supported(); }
-    public static int apiVersion() { return 20; }
+    public static int apiVersion() { return 26; }
     public static void beginJvmShutdown() { AgentSession.beginJvmShutdown(); }
 
     public void use(PreparedAgent agent) {
+        if (executor != null) throw new IllegalStateException("Calls capture already started");
         AgentSession prepared = agent.session();
         if (!prepared.instrumentCalls) throw new IllegalArgumentException("Calls were not prepared");
         session = prepared;
         this.prepared = true;
     }
+
+    /** Kept for existing callers. Refresh a retained preparation before activating the recorder. */
+    @Deprecated
+    public void use(PreparedAgent agent, boolean allowNewHooks) { use(agent); }
 
     public void start() {
         install(null, null);
@@ -101,7 +103,7 @@ public final class CallRecorder {
 
     public void activate() {
         synchronized (LIFECYCLE) {
-            session.recordingWindow(true);
+            session.recordingWindow(true, !prepared, prepared);
             recording = this;
             CaptureGate.activate(true);
             executor = new ScheduledThreadPoolExecutor(1, task -> {
@@ -145,13 +147,26 @@ public final class CallRecorder {
     }
 
     public void beginServerTick(int number) {
+        beginServerTick(number, limits);
+    }
+
+    public void beginServerTick(Limits next) {
+        beginServerTick(tickNumber + 1, next);
+    }
+
+    private void beginServerTick(int number, Limits next) {
         tickNumber = number;
         if (stopped.get() != null) return;
         synchronized (LIFECYCLE) {
             if (stopped.get() == null) {
                 long now = System.nanoTime();
-                deadline = now + firstDeadlineNanos;
-                window = new TickWindow(number, now);
+                limits = next;
+                // The soft limit is exclusive, the hard limit inclusive.
+                long softDeadline = next.tickNanos == Long.MAX_VALUE ? Long.MAX_VALUE : next.tickNanos + 1;
+                deadline = now + Math.min(next.hardTickNanos, softDeadline);
+                window = new TickWindow(number, now, next);
+                if (reservedBytes > next.memoryBytes) abort("memory", window, now, next.memoryBytes);
+                else if (heapAvailable() < next.heapReserveBytes) abort("heap", window, now, next.heapReserveBytes);
             }
         }
     }
@@ -234,10 +249,10 @@ public final class CallRecorder {
         TickWindow current = window;
         if (current == null) return;
         long now = System.nanoTime();
-        if (now - current.started() >= hardLimitNanos) {
-            abort("hard_tick_time", current, now, hardLimitNanos);
-        } else if (heapAvailable() < heapReserveBytes) {
-            abort("heap", current, now, heapReserveBytes);
+        if (now - current.started() >= current.limits.hardTickNanos) {
+            abort("hard_tick_time", current, now, current.limits.hardTickNanos);
+        } else if (heapAvailable() < current.limits.heapReserveBytes) {
+            abort("heap", current, now, current.limits.heapReserveBytes);
         }
     }
 
@@ -246,7 +261,7 @@ public final class CallRecorder {
             if (current != window || stopped.get() != null) return;
             var stop = new Stop(reason, current == null ? tickNumber : current.number(),
                     current == null ? 0 : Math.max(0, now - current.started()), limit,
-                    reservedBytes, memoryLimitBytes, heapAvailable(), heapReserveBytes);
+                    reservedBytes, limits.memoryBytes, heapAvailable(), limits.heapReserveBytes);
             if (stopped.compareAndSet(null, stop)) {
                 if (recording == this) {
                     recording = null;
@@ -272,12 +287,12 @@ public final class CallRecorder {
             abort("report_size", window, System.nanoTime(), 128L << 20);
             return false;
         }
-        if (bytes < 0 || bytes > memoryLimitBytes - reservedBytes) {
-            abort("memory", window, System.nanoTime(), memoryLimitBytes);
+        if (bytes < 0 || bytes > limits.memoryBytes - reservedBytes) {
+            abort("memory", window, System.nanoTime(), limits.memoryBytes);
             return false;
         }
-        if (allocating && heapAvailable() < heapReserveBytes + bytes) {
-            abort("heap", window, System.nanoTime(), heapReserveBytes);
+        if (allocating && bytes > heapAvailable() - limits.heapReserveBytes) {
+            abort("heap", window, System.nanoTime(), limits.heapReserveBytes);
             return false;
         }
         reservedBytes += bytes;
@@ -335,8 +350,8 @@ public final class CallRecorder {
             if (now - deadline < 0) return false;
             TickWindow current = window;
             if (current == null) return false;
-            if (now - current.started() >= hardLimitNanos) abort("hard_tick_time", current, now, hardLimitNanos);
-            else if (now - current.started() > limitNanos) abort("tick_time", current, now, limitNanos);
+            if (now - current.started() >= limits.hardTickNanos) abort("hard_tick_time", current, now, limits.hardTickNanos);
+            else if (now - current.started() > limits.tickNanos) abort("tick_time", current, now, limits.tickNanos);
         }
         if (stopped.get() == null) return false;
         finishStoppedPaths();
@@ -411,7 +426,7 @@ public final class CallRecorder {
         long count = ++target.tick.counts[slot];
         paths.startedAt[node] = now;
         target.cursor = node;
-        if (maxRepeats >= 0 && count > maxRepeats) {
+        if (limits.maxRepeats >= 0 && count > limits.maxRepeats) {
             if (!target.tick.omit(slot)) { finishStoppedPaths(); return 0; }
             target.omittingChildren = true;
         }
@@ -604,7 +619,7 @@ public final class CallRecorder {
 
         private boolean growIndex() {
             if (keys.length > Integer.MAX_VALUE / 2) {
-                abort("memory", window, System.nanoTime(), memoryLimitBytes);
+                abort("memory", window, System.nanoTime(), limits.memoryBytes);
                 return false;
             }
             if (!reserve(128L + 24L * keys.length)) return false;

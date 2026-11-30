@@ -25,13 +25,11 @@ import kotlin.math.max
 /** Reads existing holders/futures/tickets, never a chunk request, task, future join or force-load. */
 internal class ChunkTelemetryCollector(
     private val area: ProfileArea?, private val target: ProfileTarget, private val layers: RecordingLayers,
-    memoryBudget: Long
+    private val memoryBudget: () -> Long
 ) {
     private val initialScope = currentScope()
-    private val timeline = TelemetryTimeline(initialScope, memoryBudget, layers.ticketSources, layers.visibility,
-        maxWireBytes = minOf(memoryBudget, MAX_PROFILE_BYTES / 2))
-    private val tickBudgetNanos = ServerSettings.callTraceTickLimitMs * 1_000_000L
-    private val heapReserve = ServerSettings.callTraceHeapReserveMiB * 1_048_576L
+    private val timeline = TelemetryTimeline(initialScope, memoryBudget(), layers.ticketSources, layers.visibility)
+    private var heapReserve = 0L
     private val dimensions = LinkedHashMap<String, Int>()
     private var deadline = 0L
     private var operations = 0
@@ -58,10 +56,13 @@ internal class ChunkTelemetryCollector(
         if (!layers.any) return
         if (timeline.cutoff != null || tick <= lastTick) return
         check(server.isSameThread) { "Chunk telemetry must be captured on the server thread" }
-        deadline = System.nanoTime() + tickBudgetNanos
+        val settings = ServerSettings
+        deadline = System.nanoTime() + settings.callTraceTickLimitMs * 1_000_000L
+        heapReserve = settings.callTraceHeapReserveMiB * 1_048_576L
         operations = 63
         try {
-            timeline.beginFrame(tick)
+            val budget = memoryBudget()
+            timeline.beginFrame(tick, budget, minOf(budget, MAX_PROFILE_BYTES / 2))
             checkBudget()
             val scope = if (target is ProfileTarget.EntityTarget) currentScope() else initialScope
             val bounds = scope.chunkBounds()

@@ -9,18 +9,19 @@ import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /** One non-accumulating grant per server tick, shared by installation and restoration. */
 public final class AgentWork {
     private static final long STAGE_SUMMARY_INTERVAL = 2_000_000_000L;
-    private static final long RESTORE_STALL = 2_000_000_000L;
-    private static final long STALLED_CLASS_INTERVAL = 20_000_000L;
+    private static final long STALE_HEARTBEAT = 2_000_000_000L;
+    private static final long SHUTDOWN_CLASS_INTERVAL = 20_000_000L;
     private static final long BOUNDARY_POST_FRESHNESS = 50_000_000L;
     private static final long PARALLEL_TICK_WAIT = 1_250_000_000L;
     static final int DEFAULT_CLASSES_PER_BATCH = 64;
     static final int MAX_CLASSES_PER_BATCH = 256;
-    private static final int MAX_PREPARE_THREADS = 8;
+    static final int MAX_PREPARE_THREADS = 8;
     private static final long MAX_ADAPTIVE_SLICE_NANOS = 500_000_000L;
     private static final int MAX_RECOVERY_TICKS = 24;
     private static final boolean MEASURE = Boolean.getBoolean("ticksight.agent.measureTransitions");
@@ -59,14 +60,15 @@ public final class AgentWork {
         void completed(Object server);
     }
 
-    private final long budget;
+    private final LongSupplier configuredBudget;
+    private volatile long budget;
     private final Listener listener;
     private final TickBoundary boundary;
     private final IntSupplier classesPerBatch;
     private final boolean dedicatedServer;
     private final java.nio.file.Path cacheDirectory;
     private final Supplier<Class<?>[]> locationContracts;
-    private final int prepareThreads;
+    private final IntSupplier configuredThreads;
     private long heartbeat = System.nanoTime();
     private long tickGrant;
     private volatile long lastProgress = heartbeat;
@@ -77,8 +79,8 @@ public final class AgentWork {
     private long waveTick = Long.MIN_VALUE;
     private long serialTick = Long.MIN_VALUE;
     private final AgentParallelPlan.Floor nativeFloor = new AgentParallelPlan.Floor();
-    private long lastStallClass;
-    private boolean shutdown;
+    private long lastShutdownClass;
+    private volatile boolean shutdown;
     private boolean recovering;
     private boolean boundaryBootstrapAttempted;
     private boolean boundaryBootstrapUsedOnPost;
@@ -87,6 +89,11 @@ public final class AgentWork {
     private long boundaryAllowance;
     private volatile boolean boundaryAvailable;
     private volatile boolean transitioning = true;
+    private Thread startupThread;
+    private BooleanSupplier startupStopping;
+    private volatile boolean pauseRequested;
+    private boolean parked;
+    private volatile long lastResumeNanos = Long.MIN_VALUE;
 
     public AgentWork(long budget, Listener listener, TickBoundary boundary) {
         this(budget, listener, boundary, () -> DEFAULT_CLASSES_PER_BATCH);
@@ -104,33 +111,76 @@ public final class AgentWork {
     public AgentWork(long budget, Listener listener, TickBoundary boundary, IntSupplier classesPerBatch,
                      boolean dedicatedServer, java.nio.file.Path cacheDirectory, Supplier<Class<?>[]> locationContracts,
                      int prepareThreads) {
+        this(() -> budget, listener, boundary, classesPerBatch, dedicatedServer, cacheDirectory,
+                locationContracts, prepareThreads);
+    }
+
+    public AgentWork(LongSupplier budgetNanos, Listener listener, TickBoundary boundary, IntSupplier classesPerBatch,
+                     boolean dedicatedServer, java.nio.file.Path cacheDirectory, Supplier<Class<?>[]> locationContracts,
+                     int prepareThreads) {
+        this(budgetNanos, listener, boundary, classesPerBatch, dedicatedServer, cacheDirectory,
+                locationContracts, () -> prepareThreads);
+    }
+
+    public AgentWork(LongSupplier budgetNanos, Listener listener, TickBoundary boundary, IntSupplier classesPerBatch,
+                     boolean dedicatedServer, java.nio.file.Path cacheDirectory, Supplier<Class<?>[]> locationContracts,
+                     IntSupplier configuredThreads) {
+        this.configuredBudget = budgetNanos;
+        this.budget = budgetNanos.getAsLong();
         if (budget <= 0) throw new IllegalArgumentException("The retransform budget must be positive");
+        int prepareThreads = configuredThreads.getAsInt();
         if (prepareThreads < 1 || prepareThreads > MAX_PREPARE_THREADS)
             throw new IllegalArgumentException("The preparation thread count must be between 1 and " + MAX_PREPARE_THREADS);
-        this.budget = budget;
         this.listener = listener;
         this.boundary = boundary;
         this.classesPerBatch = classesPerBatch;
         this.dedicatedServer = dedicatedServer;
         this.cacheDirectory = cacheDirectory;
         this.locationContracts = locationContracts;
-        this.prepareThreads = prepareThreads;
+        this.configuredThreads = configuredThreads;
     }
 
-    int prepareThreads() { return prepareThreads; }
+    int prepareThreads() { return Math.min(MAX_PREPARE_THREADS, Math.max(1, configuredThreads.getAsInt())); }
 
     int maximumClassesPerBatch() {
         return Math.min(MAX_CLASSES_PER_BATCH, Math.max(1, classesPerBatch.getAsInt()));
     }
 
-    long budgetNanos() { return budget; }
+    /** Time budget sampled for the latest grant, or the starting value before the first tick. */
+    public long budgetNanos() { return budget; }
+
+    // Scoped to the initial installation coordinator, including rollback on failure.
+    void runAtStartup(BooleanSupplier stopping, Runnable install) {
+        startupStopping = java.util.Objects.requireNonNull(stopping);
+        startupThread = Thread.currentThread();
+        try {
+            install.run();
+        } finally {
+            startupThread = null;
+            startupStopping = null;
+        }
+    }
+
+    void checkStartupCancellation() {
+        if (Thread.currentThread() == startupThread && (shutdown || startupStopping.getAsBoolean())) {
+            if (pauseRequested) resume();
+            throw new CancellationException("Startup preparation cancelled");
+        }
+    }
 
     // Reflection can link parameter/return types on the prepare worker. Charge small
     // slices to the same grants without feeding CPU/loader work to the JVM batch model.
     long paceSelection(long started, BooleanSupplier cancelled) {
+        if (pauseRequested) pauseCheckpoint(false, cancelled);
+        if (Thread.currentThread() == startupThread) {
+            checkStartupCancellation();
+            return started;
+        }
+        started = Math.max(started, lastResumeNanos);
         long now = System.nanoTime();
-        if (now - started < Math.min(1_000_000L, budget)) return started;
-        charge(started, now, budget);
+        long selectionBudget = budget;
+        if (now - started < Math.min(1_000_000L, selectionBudget)) return started;
+        charge(started, now, selectionBudget, selectionBudget);
         while (!await(false, cancelled, 0)) { /* wait for the next tick grant */ }
         return System.nanoTime();
     }
@@ -153,10 +203,58 @@ public final class AgentWork {
             overrunDebt = 0;
         }
         transitioning = active;
+        if (!active) clearPause();
+    }
+
+    /** Stop admitting transition work. The command thread never waits for a JVM call. */
+    public synchronized void pause() {
+        if (pauseRequested || shutdown) return;
+        pauseRequested = true;
+        revokeGrant();
+        notifyAll();
+    }
+
+    public synchronized void resume() {
+        if (pauseRequested) {
+            clearPause();
+            lastResumeNanos = System.nanoTime();
+            revokeGrant();
+        }
+        notifyAll();
+    }
+
+    public boolean isPauseRequested() { return pauseRequested; }
+
+    /** Only the coordinator acknowledges this after any in-flight wave has settled. */
+    public synchronized boolean isPaused() { return pauseRequested && parked; }
+
+    private void clearPause() {
+        parked = false;
+        pauseRequested = false;
+        notifyAll();
+    }
+
+    private void revokeGrant() {
+        heartbeat = System.nanoTime();
+        tickGrant++;
+        allowance = 0;
+        spent = 0;
+        boundaryPostWindow = 0;
+        parallelWatchdogRoom = 0;
+    }
+
+    synchronized void pauseCheckpoint(boolean restore, BooleanSupplier cancelled) {
+        while (pauseRequested) {
+            AgentSession.checkJvmRunning();
+            if (!restore) checkStartupCancellation();
+            if (!restore && cancelled.getAsBoolean()) throw new CancellationException("TickSight installation cancelled");
+            parked = true;
+            waitForTick();
+        }
     }
 
     void completedTick(Object server) {
-        if (!boundaryAvailable || !transitioning || AgentSession.jvmShuttingDown()) return;
+        if (!boundaryAvailable || !transitioning || pauseRequested || AgentSession.jvmShuttingDown()) return;
         try {
             boundary.completed(server);
         } catch (Exception | LinkageError error) {
@@ -166,7 +264,7 @@ public final class AgentWork {
     }
 
     public synchronized boolean startBoundaryTick() {
-        if (boundary == null || boundaryBootstrapAttempted || !transitioning || shutdown) return false;
+        if (boundary == null || boundaryBootstrapAttempted || !transitioning || shutdown || pauseRequested) return false;
         // Starting the next real tick invalidates the previous POST immediately.
         boundaryPostWindow = 0;
         return true;
@@ -178,7 +276,8 @@ public final class AgentWork {
 
     public synchronized void tick(long debtNanos, long maxDebtNanos, long tickDurationNanos, long watchdogNanos, long postNanos) {
         boundaryBootstrapUsedOnPost = false;
-        if (boundaryAvailable) return;
+        if (boundaryAvailable || pauseRequested) return;
+        refreshBudget();
         long now = System.nanoTime();
         long interval = now - heartbeat;
         heartbeat = now;
@@ -198,7 +297,7 @@ public final class AgentWork {
         recovering = debtNanos >= maxDebtNanos || interval >= maxDebtNanos
                 || recovering && debtNanos > recoverTo;
         allowance = recovering ? 0 : Math.min(budget, maxDebtNanos - Math.max(0, debtNanos));
-        if (prepareThreads > 1) parallelWatchdogRoom = watchdogRoom(watchdogNanos, debtNanos, Math.max(0, tickDurationNanos));
+        parallelWatchdogRoom = watchdogRoom(watchdogNanos, debtNanos, Math.max(0, tickDurationNanos));
         chargeTickDebt();
         notifyAll();
     }
@@ -208,13 +307,14 @@ public final class AgentWork {
     }
 
     public synchronized void tickWithoutDebt(long watchdogNanos, long completedTickNanos) {
-        if (boundaryBootstrapUsedOnPost) return;
+        if (boundaryBootstrapUsedOnPost || pauseRequested) return;
+        refreshBudget();
         heartbeat = System.nanoTime();
         tickGrant++;
         spent = 0;
         recovering = false;
         allowance = budget;
-        if (prepareThreads > 1) parallelWatchdogRoom = watchdogRoom(watchdogNanos, 0, completedTickNanos);
+        parallelWatchdogRoom = watchdogRoom(watchdogNanos, 0, completedTickNanos);
         chargeTickDebt();
         notifyAll();
     }
@@ -232,25 +332,30 @@ public final class AgentWork {
         overrunDebt -= spent;
     }
 
+    private void refreshBudget() {
+        budget = Math.max(1L, configuredBudget.getAsLong());
+        overrunDebt = Math.min(overrunDebt, maximumDebt());
+    }
+
     public synchronized void shutdown() {
         shutdown = true;
-        notifyAll();
+        clearPause();
     }
 
     synchronized void wake() { notifyAll(); }
 
     private synchronized boolean await(boolean restore, BooleanSupplier cancelled, long minimumCost) {
+        pauseCheckpoint(restore, cancelled);
         AgentSession.checkJvmRunning();
         if (!restore && cancelled.getAsBoolean()) throw new CancellationException("TickSight installation cancelled");
         // A wave takes the class capacity of its grant even when it costs less than reserved.
-        if (!shutdown && waveTick != tickGrant && spent < allowance
-                && (spent == 0 || allowance - spent >= minimumCost)) return true;
         long now = System.nanoTime();
-        // A stopped or stalled server cannot supply tick grants. Unwind a stranded
-        // transformer gradually and resume normal grants when the server ticks again.
-        if (restore && (shutdown || now - heartbeat >= RESTORE_STALL)
-                && now - lastStallClass >= STALLED_CLASS_INTERVAL) {
-            lastStallClass = now;
+        if (!shutdown && (!restore || now - heartbeat < STALE_HEARTBEAT) && waveTick != tickGrant && spent < allowance
+                && (spent == 0 || allowance - spent >= minimumCost)) return true;
+        // An integrated world that has actually closed cannot supply further ticks.
+        // A stalled live server still owns its budget; wait for its heartbeat.
+        if (restore && shutdown && now - lastShutdownClass >= SHUTDOWN_CLASS_INTERVAL) {
+            lastShutdownClass = now;
             return true;
         }
         waitForTick();
@@ -266,22 +371,31 @@ public final class AgentWork {
         }
     }
 
-    private synchronized void charge(long started, long ended, long allowedAtStart) {
-        spent += Math.max(0, ended - Math.max(started, heartbeat));
+    private synchronized void charge(long started, long ended, long allowedAtStart, long budgetAtStart) {
+        long current = Math.max(0, ended - Math.max(started, heartbeat));
         long elapsed = ended - started;
+        long excess = elapsed - budgetAtStart;
+        if (budgetAtStart != budget && started < heartbeat) {
+            // A running JVM call can straddle a setting change. Its old interval
+            // used the old budget and only the tail belongs to the new grant.
+            excess = Math.max(0, elapsed - current - budgetAtStart)
+                    + Math.max(0, current - Math.max(0, allowance - spent));
+        }
+        spent += current;
         if (elapsed > allowedAtStart) spent = Math.max(spent, allowance);
-        carryDebt(elapsed - budget);
+        carryDebt(excess);
+    }
+
+    private long maximumDebt() {
+        return Math.min(MAX_ADAPTIVE_SLICE_NANOS, Math.min(MAX_ADAPTIVE_SLICE_NANOS, budget) * MAX_RECOVERY_TICKS);
     }
 
     private void carryDebt(long excess) {
-        if (excess > 0) {
-            long cap = Math.min(MAX_ADAPTIVE_SLICE_NANOS, budget) * MAX_RECOVERY_TICKS;
-            overrunDebt = Math.min(Math.min(cap, MAX_ADAPTIVE_SLICE_NANOS), overrunDebt + excess);
-        }
+        if (excess > 0) overrunDebt = Math.min(maximumDebt(), overrunDebt + excess);
     }
 
     private synchronized boolean waitingForServer() {
-        return recovering || System.nanoTime() - heartbeat >= RESTORE_STALL;
+        return recovering || System.nanoTime() - heartbeat >= STALE_HEARTBEAT;
     }
 
     record ParallelGrant(long tick, long available, AgentParallelPlan.Choice choice) {
@@ -342,6 +456,7 @@ public final class AgentWork {
     }
 
     final class Stage {
+        private final boolean startup = Thread.currentThread() == startupThread;
         private final String name;
         private final int total;
         private final long started = System.nanoTime();
@@ -373,13 +488,14 @@ public final class AgentWork {
         private AgentBatchPlan.WidthHint startingHint;
         private int selectedHintWidth;
         private long allowanceAtSelection;
+        private long budgetAtSelection;
         private long selectedTick;
         private boolean freshAtSelection;
         private long limitAtSelection;
         private int callsAtSelection;
         private boolean lastCallApplied;
         private long lastApiNanos;
-        private final AgentParallelPlan parallelPlan = prepareThreads > 1 ? new AgentParallelPlan() : null;
+        private final AgentParallelPlan parallelPlan = new AgentParallelPlan();
         private int controlOutputs;
         private int failuresBeforeControl;
         private int serialControls;
@@ -434,16 +550,22 @@ public final class AgentWork {
             int seconds = listener.progressIntervalSeconds();
             if (seconds > 0 && now - lastProgress >= seconds * 1_000_000_000L) {
                 reported = true;
-                update(waitingForServer() ? "waiting" : "progress");
+                update(!startup && waitingForServer() ? "waiting" : "progress");
                 log("progress", now);
                 lastProgress = System.nanoTime();
             }
         }
 
         long beforeBoundary(BooleanSupplier cancelled) {
+            if (startup) {
+                long start = beforeStartup(false, cancelled);
+                synchronized (AgentWork.this) { boundaryBootstrapAttempted = true; }
+                return start;
+            }
             waitingSince = System.nanoTime();
             while (true) {
                 synchronized (AgentWork.this) {
+                    pauseCheckpoint(false, cancelled);
                     AgentSession.checkJvmRunning();
                     if (cancelled.getAsBoolean() || shutdown)
                         throw new CancellationException("TickSight tick completion installation cancelled");
@@ -455,6 +577,7 @@ public final class AgentWork {
                         boundaryBootstrapUsedOnPost = true;
                         spent = allowance;
                         allowanceAtSelection = boundaryAllowance;
+                        budgetAtSelection = budget;
                         freshAtSelection = true;
                         callsAtSelection = operations;
                         waitingNanos += now - waitingSince;
@@ -486,7 +609,7 @@ public final class AgentWork {
         }
 
         void serialOutputs(Class<?>[] types, java.util.Set<Class<?>> changed) {
-            if (parallelPlan == null || !parallelPlan.controlling()) return;
+            if (!parallelPlan.controlling()) return;
             for (Class<?> type : types) if (changed.contains(type)) controlOutputs++;
         }
 
@@ -499,6 +622,7 @@ public final class AgentWork {
         }
 
         private long before(boolean restore, BooleanSupplier cancelled, int remaining, boolean preferParallel) {
+            if (startup) return beforeStartup(restore, cancelled);
             waitingSince = System.nanoTime();
             boolean delayed = false;
             long delayedHeartbeat = 0;
@@ -508,6 +632,7 @@ public final class AgentWork {
             parallelAtSelection = null;
             while (true) {
                 permit: synchronized (AgentWork.this) {
+                    pauseCheckpoint(restore, cancelled);
                     AgentSession.checkJvmRunning();
                     if (!restore && cancelled.getAsBoolean()) throw new CancellationException("TickSight installation cancelled");
                     int maximum = Math.min(maximumClassesPerBatch(), remaining);
@@ -516,7 +641,8 @@ public final class AgentWork {
                     long available = shutdown ? 0 : Math.min(MAX_ADAPTIVE_SLICE_NANOS, Math.max(0, allowance - spent));
                     boolean fresh = available > 0 && spent == 0;
                     long now = System.nanoTime();
-                    if (preferParallel && maximum >= 2 && lastAttemptTick != tickGrant && !shutdown) {
+                    boolean tryParallel = preferParallel && maximum >= 2 && prepareThreads() > 1 && !shutdown;
+                    if (tryParallel && lastAttemptTick != tickGrant) {
                         lastAttemptTick = tickGrant;
                         selectedTick = tickGrant;
                         parallelAtSelection = reserveParallel(remaining);
@@ -525,7 +651,7 @@ public final class AgentWork {
                             break;
                         }
                     }
-                    if (preferParallel && maximum >= 2 && !shutdown && parallelPlan.ready(tickGrant)
+                    if (tryParallel && parallelPlan.ready(tickGrant)
                             && (serialTick == tickGrant || now - heartbeat >= BOUNDARY_POST_FRESHNESS)) {
                         if (parallelWaitUntil == 0 && lastParallelWaitTick != tickGrant) {
                             lastParallelWaitTick = tickGrant;
@@ -549,6 +675,7 @@ public final class AgentWork {
                     if (await(restore, cancelled, defer ? Long.MAX_VALUE : minimumCost)) {
                         freshAtSelection = fresh;
                         allowanceAtSelection = available;
+                        budgetAtSelection = budget;
                         selectedTick = tickGrant;
                         break;
                     }
@@ -558,14 +685,26 @@ public final class AgentWork {
             waitingNanos += System.nanoTime() - waitingSince;
             waitingSince = 0;
             if (parallelAtSelection != null) return System.nanoTime();
-            if (!preferParallel) progress();
-            limitAtSelection = plan.selectionLimit(allowanceAtSelection, Math.min(budget, MAX_ADAPTIVE_SLICE_NANOS), freshAtSelection);
+            if (!preferParallel || prepareThreads() == 1) progress();
+            limitAtSelection = plan.selectionLimit(allowanceAtSelection, Math.min(budgetAtSelection, MAX_ADAPTIVE_SLICE_NANOS), freshAtSelection);
             callsAtSelection = operations;
             return System.nanoTime();
         }
 
+        private long beforeStartup(boolean restore, BooleanSupplier cancelled) {
+            if (!restore) checkStartupCancellation();
+            pauseCheckpoint(restore, cancelled);
+            AgentSession.checkJvmRunning();
+            if (!restore && (shutdown || cancelled.getAsBoolean()))
+                throw new CancellationException("Startup preparation cancelled");
+            progress();
+            return System.nanoTime();
+        }
+
         int slice(int remaining) {
+            if (shutdown) return 1;
             int maximum = Math.min(maximumClassesPerBatch(), remaining);
+            if (startup) return maximum;
             if (startingHint != null && startingHint.width() > maximum) startingHint = null;
             if (startingHint != null && freshAtSelection) {
                 var hint = startingHint;
@@ -580,26 +719,23 @@ public final class AgentWork {
         }
 
         int retrySlice(int remaining) {
+            if (startup) return slice(remaining);
             return plan.retryWidth(Math.min(maximumClassesPerBatch(), remaining), allowanceAtSelection, freshAtSelection);
         }
 
         void retransform(Instrumentation instance, Class<?>[] types) throws UnmodifiableClassException {
-            if (parallelPlan != null) {
-                synchronized (AgentWork.this) { serialTick = tickGrant; }
-            }
+            synchronized (AgentWork.this) { serialTick = tickGrant; }
             serial.invoked = false;
             try {
                 serial.invoke(instance, types);
             } finally {
                 if (serial.invoked) {
-                    if (parallelPlan != null) {
-                        synchronized (AgentWork.this) {
-                            if (serial.start - heartbeat >= 0) serialTick = tickGrant;
-                        }
+                    synchronized (AgentWork.this) {
+                        if (serial.start - heartbeat >= 0) serialTick = tickGrant;
                     }
                     peakInFlight = Math.max(1, peakInFlight);
                     record(serial, types.length, allowanceAtSelection, freshAtSelection);
-                    if (parallelPlan != null && serial.applied)
+                    if (!startup && serial.applied)
                         nativeFloor.serial(serial.end - serial.start);
                 }
             }
@@ -607,6 +743,7 @@ public final class AgentWork {
 
         ParallelGrant reserveParallel(int remaining) {
             synchronized (AgentWork.this) {
+                if (pauseRequested) return null;
                 long age = System.nanoTime() - heartbeat;
                 if (selectedTick != tickGrant || age >= BOUNDARY_POST_FRESHNESS) {
                     parallelRejectStale++;
@@ -625,7 +762,7 @@ public final class AgentWork {
                 long available = Math.min(MAX_ADAPTIVE_SLICE_NANOS, allowance - spent);
                 available = Math.min(available, parallelWatchdogRoom - BOUNDARY_POST_FRESHNESS);
                 long probeMinimum = Math.max(1, Math.min(budget, MAX_ADAPTIVE_SLICE_NANOS) / 2);
-                AgentParallelPlan.Choice choice = parallelPlan.choose(prepareThreads, limit, available, probeMinimum, tickGrant,
+                AgentParallelPlan.Choice choice = parallelPlan.choose(prepareThreads(), limit, available, probeMinimum, tickGrant,
                         plan.fittingWidth(limit, available));
                 if (choice == null) {
                     if (parallelPlan.ready(tickGrant)) parallelRejectBudget++;
@@ -648,9 +785,9 @@ public final class AgentWork {
         boolean beginParallel(ParallelGrant grant, BooleanSupplier cancelled) {
             synchronized (AgentWork.this) {
                 long age = System.nanoTime() - heartbeat;
-                return !AgentSession.jvmShuttingDown() && !cancelled.getAsBoolean() && !shutdown
+                return !AgentSession.jvmShuttingDown() && !cancelled.getAsBoolean() && !shutdown && !pauseRequested
                         && grant.tick() == tickGrant && age < BOUNDARY_POST_FRESHNESS
-                        && parallelWatchdogRoom - age >= grant.cost()
+                        && parallelWatchdogRoom - age >= grant.cost() && grant.batches() <= prepareThreads()
                         && grant.choice().shape().classes() <= maximumClassesPerBatch();
             }
         }
@@ -742,7 +879,7 @@ public final class AgentWork {
             attemptedClasses += count;
             retransformNanos += elapsed;
             maximumCallNanos = Math.max(maximumCallNanos, elapsed);
-            if (elapsed > reservation) overrunCalls++;
+            if (!startup && elapsed > reservation) overrunCalls++;
             operationsBySize[count]++;
             if (MEASURE) {
                 nanosBySize[count] += elapsed;
@@ -760,10 +897,10 @@ public final class AgentWork {
 
         void after(long started, int attempted, boolean completed, boolean learn) {
             long ended = System.nanoTime();
-            charge(started, ended, allowanceAtSelection);
+            if (!startup) charge(started, ended, allowanceAtSelection, budgetAtSelection);
             long elapsed = ended - started;
             sliceNanos += elapsed;
-            if (learn && operations != callsAtSelection) {
+            if (!startup && learn && operations != callsAtSelection) {
                 if (!lastCallApplied) plan.observed(attempted, lastApiNanos, allowanceAtSelection, false, freshAtSelection);
                 else if (completed) plan.observed(attempted, elapsed, limitAtSelection, true, freshAtSelection);
             }
@@ -808,7 +945,8 @@ public final class AgentWork {
                     + " attempted_classes=" + attemptedClasses + " max_batch=" + largestBatch
                     + " jvm_ok=" + (operations - failedCalls) + " jvm_failed=" + failedCalls
                     + " failed_api_ns=" + failedApiNanos + " failed_single_calls=" + failedSingleCalls
-                    + " fresh_calls=" + freshCalls + " tail_calls=" + (operations - freshCalls) + " delayed_tails=" + delayedTails
+                    + " fresh_calls=" + freshCalls + " tail_calls=" + (startup ? 0 : operations - freshCalls)
+                    + (startup ? " startup_calls=" + operations : "") + " delayed_tails=" + delayedTails
                     + " retransform_ns=" + retransformNanos + " slice_ns=" + sliceNanos
                     + " wait_ns=" + (waitingNanos + (waitingSince == 0 ? 0 : now - waitingSince))
                     + " overrun_calls=" + overrunCalls + " max_call_ns=" + maximumCallNanos

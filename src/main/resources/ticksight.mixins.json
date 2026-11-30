@@ -18,7 +18,7 @@
     "ServerLevelMixin"
   ],
   "client": [],
-  "server": [],
+  "server": ["DedicatedServerStartupMixin"],
   "injectors": {
     "defaultRequire": 1
   }

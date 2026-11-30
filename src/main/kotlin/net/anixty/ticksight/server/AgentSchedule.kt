@@ -38,7 +38,7 @@ internal class AgentProgress(
 }
 
 internal class AgentSchedule(
-    private val server: MinecraftServer, val budgetMs: Int, val resetLag: Boolean,
+    private val server: MinecraftServer, val resetLag: Boolean,
     listener: AgentWork.Listener
 ) {
     private val scheduler = if (resetLag) server as MinecraftServerScheduleAccessor else null
@@ -47,13 +47,14 @@ internal class AgentSchedule(
     private var postedTick: Int? = null
     private var completedTick: Int? = null
     private var postedTickStarted = Long.MIN_VALUE
-    val prepareThreads = ServerSettings.agentPrepareThreads
-    val work = AgentWork(budgetMs * 1_000_000L, listener,
+    val prepareThreads get() = ServerSettings.agentPrepareThreads
+    val budgetMs get() = (work.budgetNanos() / 1_000_000L).toInt()
+    val work = AgentWork(java.util.function.LongSupplier { ServerSettings.agentRetransformBudgetMsPerTick * 1_000_000L }, listener,
         if (scheduler != null) AgentWork.TickBoundary(::completeTick) else null,
         java.util.function.IntSupplier { ServerSettings.agentMaxClassesPerBatch }, server is DedicatedServer && Platform.getEnvironment() == Env.SERVER, configFile.parent, {
             // These receivers carry their own location even before any lookup or ticker.
             arrayOf<Class<*>>(net.minecraft.world.entity.Entity::class.java, net.minecraft.world.level.block.entity.BlockEntity::class.java)
-        }, prepareThreads)
+        }, java.util.function.IntSupplier { prepareThreads })
     private val watchdogMillis = (server as? DedicatedServer)?.maxTickLength?.takeIf { it > 0 }
     private val maxDebtNanos = watchdogMillis?.let {
         (it.coerceAtMost(4_000) * 1_000_000L / 8).coerceAtLeast(1)
@@ -62,7 +63,8 @@ internal class AgentSchedule(
         ?.times(1_000_000L) ?: Long.MAX_VALUE
 
     fun beforeTick() {
-        if (scheduler == null || !server.isSameThread || (!work.startBoundaryTick() && prepareThreads == 1)) return
+        if (!server.isSameThread) return
+        if (scheduler != null) work.startBoundaryTick()
         boundaryStartTick = server.tickCount
         boundaryStartNanos = System.nanoTime()
     }
@@ -71,24 +73,22 @@ internal class AgentSchedule(
         if (!server.isSameThread) return
         var duration = -1L
         var postNanos = 0L
-        if (scheduler != null) {
-            val tick = server.tickCount
-            if (postedTick == tick) return
-            postedTick = tick
-            val started = boundaryStartNanos
-            boundaryStartNanos = Long.MIN_VALUE
-            postedTickStarted = Long.MIN_VALUE
-            // Forge can deliver PRE before advancing the counter.
-            val confirmed = started != Long.MIN_VALUE && tick - boundaryStartTick in 0..1
-            //? if >=1.21 {
-            if (confirmed && !server.isPaused) {
-            //?} else {
-            /*if (confirmed) {
-            *///?}
-                postNanos = System.nanoTime()
-                duration = postNanos - started
-                postedTickStarted = started
-            }
+        val tick = server.tickCount
+        if (postedTick == tick) return
+        postedTick = tick
+        val started = boundaryStartNanos
+        boundaryStartNanos = Long.MIN_VALUE
+        postedTickStarted = Long.MIN_VALUE
+        // Forge can deliver PRE before advancing the counter.
+        val confirmed = started != Long.MIN_VALUE && tick - boundaryStartTick in 0..1
+        //? if >=1.21 {
+        if (confirmed && !server.isPaused) {
+        //?} else {
+        /*if (confirmed) {
+        *///?}
+            postNanos = System.nanoTime()
+            duration = postNanos - started
+            postedTickStarted = started
         }
         //? if <1.21 {
         /*val debt = (Util.getMillis() - server.nextTickTime) * 1_000_000L
@@ -99,7 +99,7 @@ internal class AgentSchedule(
     }
 
     private fun completeTick(receiver: Any) {
-        if (receiver !== server || !server.isSameThread) return
+        if (receiver !== server || !server.isSameThread || work.isPauseRequested) return
         val tick = server.tickCount
         if (postedTick != tick || completedTick == tick) return
         completedTick = tick
@@ -109,8 +109,7 @@ internal class AgentSchedule(
         val now = Util.getNanos()
         //?}
         if (now - server.nextTickTime > 0) checkNotNull(scheduler).`ticksight$setNextTickDeadline`(now)
-        if (prepareThreads == 1) work.tickWithoutDebt()
-        else work.tickWithoutDebt(watchdogNanos,
+        work.tickWithoutDebt(watchdogNanos,
             if (postedTickStarted == Long.MIN_VALUE) -1 else System.nanoTime() - postedTickStarted)
     }
 

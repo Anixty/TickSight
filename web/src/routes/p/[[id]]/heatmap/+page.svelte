@@ -7,7 +7,7 @@
   import { callSourceLabel, dimensionLoad, entryValue, handlerInPeriod, handlerWindowLabel, handlerWindow, locationHandlerKey, locationHandlerLabel, locationPhaseLabel,
     mappedHandlerEntries, readMapPeriod, readMode, readTick, shortOperation, summarizeLocationCoverage, tickOperation } from '$lib/profiling';
   import { cellKey, cellSize, loadColor, mapCell, mapSelectionRect, isRectSelected, mapIndividualUrl, mapNames, mapSizes,
-    mapTeleport, spatialIndex, mapRowQuery, viewportBuckets, selectRect, selectionEdges, scaleBar, minimumMerge, maximumMerge,
+    mapTeleport, chunkTeleport, spatialIndex, mapRowQuery, viewportBuckets, selectRect, selectionEdges, scaleBar, minimumMerge, maximumMerge,
     defaultMerge, mapTrackTarget, mapTrackCommands, mapBlockCommand, chatCommandLimit, commandForClipboard, separateCoveredAreas,
     type CoveredChunk, type MapRect, type MapSource } from '$lib/heatmap';
   import { copyTPCommand, copyCommand } from '$lib/utils';
@@ -159,12 +159,22 @@
   $: contextInfo = context ? index.summarize(context.rects, mode, selectedTick) : null;
   $: contextTick = mode === 'peak' ? contextInfo?.tick ?? selectedTick : selectedTick;
   $: selectionWork = context ? namesAt(context.rects, attributedRows, mode, contextTick) : [];
-  $: exactHotspot = data.profile.locations && context ? index.rowsIn(context.rects, mode, contextTick)
-    .filter(entry => entry.locationKind !== 'chunk')
-    .reduce<(typeof entries)[number] | undefined>((best, entry) =>
-      !best || entryValue(entry, mode === 'peak' ? 'tick' : mode, contextTick) >
-        entryValue(best, mode === 'peak' ? 'tick' : mode, contextTick) ? entry : best, undefined) : undefined;
-  $: teleport = exactHotspot?.position ?? (context && !data.profile.locations ? mapTeleport(entries, context.worldX, context.worldZ) : null);
+  $: contextEntries = data.profile.locations && context ? index.rowsIn(context.rects, mode, contextTick) : [];
+  // At block zoom a chunk-only observation covers the clicked block, but has no block-level timing.
+  $: teleportCandidates = data.profile.locations && context && !selection.length && size === 1 && !contextEntries.length
+    ? index.rowsIn([mapCell(context.worldX, context.worldZ, 16)], mode, contextTick).filter(entry => entry.locationKind === 'chunk')
+    : contextEntries;
+  $: teleportEntry = teleportCandidates
+    .reduce<(typeof entries)[number] | undefined>((best, entry) => {
+      if (!best) return entry;
+      const chunk = entry.locationKind === 'chunk';
+      if (chunk !== (best.locationKind === 'chunk')) return chunk ? best : entry;
+      const metric = mode === 'peak' ? 'tick' : mode;
+      return entryValue(entry, metric, contextTick) > entryValue(best, metric, contextTick) ? entry : best;
+    }, undefined);
+  $: teleport = teleportEntry?.locationKind === 'chunk'
+    ? chunkTeleport(Math.floor(teleportEntry.position.x / 16), Math.floor(teleportEntry.position.z / 16))
+    : teleportEntry?.position ?? (context && !data.profile.locations ? mapTeleport(entries, context.worldX, context.worldZ) : null);
   $: trackCommands = context ? mapTrackCommands(dimension, index, context.track, mode, selectedTick, !!locations) : [];
   $: manualBlock = context && Number.isSafeInteger(blockY)
     ? mapBlockCommand(dimension, context.worldX, blockY!, context.worldZ, !!data.profile.locations) : null;
@@ -986,8 +996,8 @@
             <p>Outside entity and block-entity ticks · XYZ {formatTime(outsideTicker.xyz)} · chunk only {formatTime(outsideTicker.chunk)}</p>
           {/if}
           {#if locations?.cutoff}<p>Recording cut short · {locations.cutoff.replaceAll('_', ' ')}</p>{/if}
-          {#if locations?.lateClasses?.deferred && (locations.lateClasses.observed || locations.lateClasses.pendingAtStart || locations.lateClasses.overflow)}
-            <p>Some late-loaded classes were deferred until the next preparation.</p>
+          {#if locations?.uninstrumentedReceiverTypes || (locations?.lateClasses?.deferred && (locations.lateClasses.observed || locations.lateClasses.pendingAtStart || locations.lateClasses.overflow))}
+            <p>Work in newly discovered classes or handlers may be missing from this recording.</p>
           {/if}
           {#if locations?.phases?.handlerOverflow}<p>Some handler names were omitted at the identity limit.</p>{/if}
           {#if period !== 'all' && locations?.phases?.handlers.some(handler => handlerWindow(handler) === undefined)}
@@ -1141,7 +1151,7 @@
         </details>
       {/if}
     {/if}
-    {#if teleport}<button role="menuitem" class="menu-action" title={teleport.y === '~' ? 'Keep your Y; no unique recorded height at the clicked column' : `${exactHotspot?.locationAttribution === 'caller' ? 'Call source' : 'Recorded'} Y ${teleport.y}`}
+    {#if teleport}<button role="menuitem" class="menu-action" title={teleport.y === '~' ? 'Keep your current Y' : `${teleportEntry?.locationAttribution === 'caller' ? 'Call source' : 'Recorded'} Y ${teleport.y}`}
       on:click={() => { copyTPCommand(dimension, teleport); context = null; }}>Copy teleport command</button>{/if}
     <button role="menuitem" class="menu-action" disabled={!selection.length} on:click={clearSelection}>Clear selection</button>
   </div>

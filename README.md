@@ -65,6 +65,7 @@ dimensions, without stack sampling or exact calls, and initially shows averages.
 | `sample` | Collect stack traces for ticking objects | One recording mode per run |
 | `calls` | Record method counts and timings for ticking objects | Requires the Java agent; one recording mode per run |
 | `locations` | Map server-thread work to observed locations | Requires the Java agent; one recording mode per run |
+| `no-new-hooks` | Skip hook installation before recording | Requires `calls` or `locations` and a ready preparation for that mode |
 | `peak` | Initially show each object's largest total time within one server tick; default is average | Every recording mode and scope |
 | `full` | Trace unlimited method repeats (-1) for this run; default is configured repeat limit | Requires explicit calls; keeps every safety budget |
 | `no-tickets` | Skip chunk ticket sources and levels for this run; recorded by default | Every mode and scope; chunk readiness, generation, tracking and players remain |
@@ -172,7 +173,9 @@ topics explain details with clickable examples. Clicking inserts an editable
 command; it executes only after you send it.
 
 `/ticksight configure` lists the server settings by purpose. Hover for the
-description and default. Click to edit.
+description and default. Click to edit. You can also edit `config/ticksight.json`
+while the server is running. TickSight reads saved changes on a server tick.
+If the file is incomplete or invalid, the running settings stay in effect.
 
 Strings use command quotes; `allowedPlayers` is a JSON UUID array inside
 that quoted string. For example:
@@ -221,10 +224,10 @@ server, put it on its own line in `user_jvm_args.txt`.
 -Djdk.attach.allowAttachSelf=true
 ```
 
-For a single recording, run `/ticksight run 5t calls` or
-`/ticksight run 5t locations`. TickSight prepares the requested mode and
-restores the instrumented classes afterwards. Basic timings and stack sampling
-work without the agent.
+Run `/ticksight run 5t calls` or `/ticksight run 5t locations`. The first run
+prepares the requested mode. When recording ends, TickSight freezes the data
+and exports the report. The installed hooks stay ready for subsequent runs.
+Basic timings and stack sampling work without the agent.
 
 If the JVM reports that dynamic agent loading is disabled, you can enable it
 with `-XX:+EnableDynamicAgentLoading` at startup. For servers that disable
@@ -241,42 +244,75 @@ Choose **In server ticks** for entity ticks, block updates and event listeners, 
 exclude idle time between tasks and work on other threads.
 
 Select a handler to see where it spent time. When an exact position is available,
-right-click it and choose **Copy teleport command**. A chunk-level result narrows
-the search to a chunk. **Call source** marks the calling object when the target
+right-click it and choose **Copy teleport command**. For a chunk-level result,
+**Visit** copies a command to the center of that chunk at your current Y.
+**Call source** marks the calling object when the target
 lacks usable coordinates. If neither position is known, the report still shows
 the measured time under **Dimension only** or **Unknown**. For a chunk or X/Z
 selection, a chunk that only partly overlaps the selection counts as unresolved.
 
 ### Reusing a prepared agent
 
-Preparing loaded classes can take time and slow server ticks. To take several
-profiles in succession, prepare once and wait for the ready message:
+Preparing loaded classes can take time and slow server ticks. To do that work
+before the first recording, prepare the agent and wait for the ready message:
 
 ```text
 /ticksight agent prepare locations
 ```
 
-Then run your `locations` profiles. Use `/ticksight agent prepare calls` for call
-trees or `/ticksight agent prepare all` for both modes. Check readiness with
-`/ticksight agent status`. When finished, or before changing modes, run
-`/ticksight agent restore`. The first calls to a newly loaded class may run
-before the agent can instrument it.
+Use `/ticksight agent prepare all` if you want to alternate between call trees
+and location maps. Check the prepared modes with `/ticksight agent status`. To
+switch to a mode outside that set, run `/ticksight agent restore`, then prepare
+the desired mode. Completed recordings, `/ticksight stop`, and normal time or
+memory cutoffs leave the prepared set available. Run `/ticksight agent restore`
+when you want to remove the hooks.
 
-To prepare automatically at server startup, set `agentPrepareOnStart` to
-`locations`, `calls`, or `all`. The default is `off`. An explicitly prepared
-agent stays available between recordings. TickSight reminds operators every
-three minutes while it remains prepared.
+Before a `calls` or `locations` recording, TickSight checks queued classes
+and installs any missing hooks it can use. The set of hooks stays fixed while
+recording. If a class loads or a handler first appears during a tick, recording
+continues with the existing hooks. The report can cover every requested tick
+and still have gaps in method or location coverage. A later run can pick up
+eligible classes from the queue.
+
+To skip the pre-recording check as well, use `/ticksight run 5t locations no-new-hooks`
+or `/ticksight run 5t calls no-new-hooks`. The requested mode must already be
+prepared. Queued classes remain available for a later run without this modifier.
+
+To prepare before players can join, set `agentPrepareOnStart` to `locations`,
+`calls`, or `all` and restart the server. The default is `off`. A dedicated server
+prepares the classes loaded so far before opening its game port. Watch the console
+for `TickSight startup preparation READY`. Startup uses batches up to
+`agentMaxClassesPerBatch` without waiting for game ticks. Classes loaded later
+follow the normal handling for an already prepared agent.
+
+If startup preparation fails, the dedicated server leaves the game port closed
+and logs the cause. Correct the agent setup or set `agentPrepareOnStart` to
+`off` before starting it again. Once the server is running, manual preparation
+and restoration use the shared tick budget. To stop the recurring prepared-agent
+reminder, run `/ticksight set agentReminderIntervalSeconds 0`.
 
 Use `/ticksight configure` to see these settings or `/ticksight set <field> <value>`
 to change one.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `agentRetransformBudgetMsPerTick` | 500 ms | Shared time budget for installing and restoring classes. Lower it to spread preparation over more ticks. A single JVM call can exceed the budget. |
+| `agentRetransformBudgetMsPerTick` | 500 ms | Shared budget for installing and restoring classes. Changes apply on the next tick grant. A JVM call already in progress can exceed the budget. |
 | `agentMaxClassesPerBatch` | 64 | Maximum classes per batch across all workers (1–256). A change takes effect when the next batch is planned. |
-| `agentPrepareThreads` | 4 | Maximum workers for the next preparation (1–8). All workers share the tick budget. |
+| `agentPrepareThreads` | 4 | Maximum preparation workers (1–8). A change applies to upcoming work in the current preparation. |
 | `agentProgressIntervalSeconds` | 7 | Seconds between progress messages. Set to 0 or less to disable periodic messages. |
-| `agentResetTickLag` | `true` | Clears accumulated scheduling delay during preparation and restoration. Set to `false` to let the server catch up on its usual schedule. |
+| `agentReminderIntervalSeconds` | 180 | Seconds between reminders while the agent is prepared. Set to 0 to turn them off. Changes take effect while the server is running. |
+| `agentResetTickLag` | `true` | Clears accumulated scheduling delay during preparation and restoration. The agent selects its tick hook at the start of preparation. |
+
+To pause a preparation or restoration, run `/ticksight agent stop`. Already
+admitted JVM calls can finish. Use `/ticksight agent status` to check when
+the worker has paused. Changed classes stay in their current state.
+
+Use `/ticksight agent resume` to continue the same operation, or
+`/ticksight agent restore` to remove the hooks. During an installation,
+`restore` requests cancellation and rolls back the classes already changed.
+Restoration waits for tick time when the server stalls. A failed initial
+installation rolls back its partial changes. Closing an integrated world
+also cleans up its preparation before the next world uses the same JVM.
 
 ### Method call counts
 
@@ -318,26 +354,39 @@ Further invocations retain their exact count and inclusive elapsed time, while
 their descendants are omitted. The limit resets each tick and applies separately
 to each parent path. Omitted invocations are marked on the row. Their self time
 is unavailable, and child counts refer to the traced invocations of the parent.
-Use `/ticksight set callTraceMaxRepeats 128` to apply a limit to the next recording.
+Use `/ticksight set callTraceMaxRepeats 128` to change the limit from the next
+recorded tick. An explicit `full` recording keeps its unlimited repeat count.
 
-New configurations use the following recording limits. Existing configurations
-keep their saved values.
+### Recording limits
+
+Set the shared recording memory budget with `/ticksight set recordingMemoryLimitMiB 1024`
+or edit `config/ticksight.json`. The old name `callTraceMemoryLimitMiB` is
+accepted for existing configurations and commands. These are the default limits:
 
 ```json
 {
   "callTraceTickLimitMs": 1536,
   "callTraceMaxRepeats": 128,
   "callTraceHardTickLimitMs": 5000,
-  "callTraceMemoryLimitMiB": 1024,
+  "recordingMemoryLimitMiB": 1024,
   "callTraceHeapReserveMiB": 256
 }
 ```
 
 A watchdog checks the hard tick limit while the server thread is busy.
 If it stops recording, TickSight finalizes the partial report when the server
-thread finishes the tick. Recording also stops when it exhausts the memory
-budget or free heap falls below the reserve. The exported JSON has a separate
-limit of 128 MiB. These limits also apply to `full` recordings.
+thread finishes the tick. Recording also stops when its estimated working data
+exceeds the memory budget or free heap falls below the reserve. The exported JSON
+contains the collected results and has a separate file size limit of 128 MiB.
+These limits also apply to `full` recordings.
+
+With chunk layers enabled, a `locations` run uses one quarter of the budget
+for those layers. A `calls` run assigns up to one quarter, capped at 32 MiB,
+to chunk layers. The rest goes to the selected recorder. For example, a
+128 MiB budget allows 96 MiB for Locations and 32 MiB for chunk telemetry.
+`no-layers` leaves the whole budget for the recorder. Changes apply at the
+next tick for Calls, the next tick or between-tick task for Locations, and the
+next frame for chunk telemetry.
 
 Reports whose uploads are disabled or fail, and partial call reports, are saved
 as JSON under `ticksight/profiles/`. The directory retains the latest 32 saved
@@ -356,6 +405,12 @@ Use short recordings to limit the overhead from recording calls.
 TickSight remembers which classes the JVM rejected when tried individually.
 During the next preparation it retries those classes separately so the others
 can stay in larger batches. This cache is enabled by default.
+
+On a dedicated server a mod's method signatures can refer to client classes.
+If inspecting an owner's methods fails, TickSight saves a hint in
+`config/ticksight-schema-failures.cache`. On a matching later launch,
+Locations skips that reflective check and inspects the bytecode supplied by
+the JVM, so server methods in the same class can still be profiled.
 
 Use `/ticksight agent cache locations` to inspect available class resources in
 the background. `/ticksight agent status` displays progress, and
@@ -380,6 +435,10 @@ runtime bytes match exactly. Classes whose transformed bytes differ are
 rechecked.
 
 ## Profile uploads
+
+TickSight announces when an upload starts, then posts the report link after it
+succeeds. If a limit stops the recording, the message includes the reason.
+With uploads disabled, a partial report is saved locally.
 
 TickSight's default hosted viewer is [ticksight.anixty.net](https://ticksight.anixty.net/).
 The server posts gzip-compressed UTF-8 JSON to its `/v1/add` endpoint and expects

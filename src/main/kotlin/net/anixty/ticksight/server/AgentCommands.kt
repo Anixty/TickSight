@@ -13,23 +13,34 @@ internal enum class AgentModes(val command: String, val calls: Boolean, val loca
 
 internal data class AgentCommandResult(val message: Component, val success: Boolean = true)
 
-internal class AgentReminder(now: Long = System.nanoTime()) {
-    private var next = now + INTERVAL
+internal class AgentReminder(private var intervalSeconds: Int, now: Long = System.nanoTime()) {
+    private var last = now
 
-    fun due(now: Long): Boolean {
-        if (now - next < 0) return false
-        next = now + INTERVAL
+    fun due(now: Long, seconds: Int): Boolean {
+        if (seconds != intervalSeconds) {
+            intervalSeconds = seconds
+            last = now
+            return false
+        }
+        if (seconds <= 0 || now - last < seconds * 1_000_000_000L) return false
+        last = now
         return true
-    }
-
-    companion object {
-        private const val INTERVAL = 180_000_000_000L
     }
 }
 
 internal fun agentCommand() = Commands.literal("agent")
     .then(Commands.literal("status").executes { context ->
         context.source.sendSuccess({ TickSight.PROFILER.agentStatus() }, false)
+        1
+    })
+    .then(Commands.literal("stop").executes { context ->
+        val result = TickSight.PROFILER.stopAgentTransition(context.source.server)
+        context.source.sendSuccess({ result }, false)
+        1
+    })
+    .then(Commands.literal("resume").executes { context ->
+        val result = TickSight.PROFILER.resumeAgentTransition(context.source.server)
+        context.source.sendSuccess({ result }, false)
         1
     })
     .then(Commands.literal("cache")

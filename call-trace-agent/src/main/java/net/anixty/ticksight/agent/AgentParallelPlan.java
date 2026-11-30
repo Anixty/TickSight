@@ -68,9 +68,9 @@ final class AgentParallelPlan {
     boolean ready(long tick) { return learned != null || tick >= retryAfter; }
 
     Choice choose(int threads, int limit, long available, long probeMinimum, long tick, int fittedSerialWidth) {
-        if (controlling() || limit < 2 || available <= 0) return null;
+        if (controlling() || threads < 2 || limit < 2 || available <= 0) return null;
         long provenCost = padded(learnedWall);
-        boolean learnedFits = learned != null && learned.classes() <= limit && provenCost <= available;
+        boolean learnedFits = learned != null && learned.lanes() <= threads && learned.classes() <= limit && provenCost <= available;
         // Periodically compare the current shape again as the queue's class mix changes.
         // A cold grant buys up to four classes per worker at the maximum budget.
         // Even at small budgets useful lanes start together; their shared volume grows on evidence.
@@ -79,7 +79,7 @@ final class AgentParallelPlan {
         int lanes = Math.min(threads, volume);
         if (recovery != null) {
             volume = Math.min(recovery.classes(), limit);
-            lanes = Math.min(recovery.lanes(), volume);
+            lanes = Math.min(threads, Math.min(recovery.lanes(), volume));
         } else if (learnedFits) {
             volume = Math.min(limit, 2 * learned.classes());
             lanes = Math.min(threads, volume);

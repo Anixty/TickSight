@@ -19,8 +19,10 @@
       ? `${number.format(value! / 1000)} µs` : `${number.format(value!)} ns`;
   const stopLabels: Record<string, string> = {
     duration: 'Requested duration reached', stopped: 'Stopped manually', limit: 'Recording limit',
-    tick_time: 'Tick time limit', hard_tick_time: 'Watchdog limit', memory: 'Memory budget',
-    heap: 'Heap reserve', report_size: 'Report size limit'
+    tick_time: 'Tick time limit', hard_tick_time: 'Watchdog limit', memory: 'Recording memory limit',
+    heap: 'Heap reserve', report_size: 'Report size limit',
+    receiver_install_budget: 'Time budget for installing handler hooks',
+    receiver_install_failed: 'Could not install handler hooks'
   };
 
   function bytes(value: number | undefined) {
@@ -40,9 +42,17 @@
   $: calls = data.profile.callTrace;
   $: limits = recording?.calls;
   $: settings = info.settings;
+  $: totalMemoryAtStart = settings?.recordingMemoryLimitMiB ?? settings?.callTraceMemoryLimitMiB;
+  $: totalMemoryAtEnd = info.settingsAtEnd?.recordingMemoryLimitMiB ?? info.settingsAtEnd?.callTraceMemoryLimitMiB ?? totalMemoryAtStart;
+  $: budgetChanged = totalMemoryAtStart != null && totalMemoryAtEnd != null && totalMemoryAtStart !== totalMemoryAtEnd;
+  $: locationMemory = data.profile.locations?.memoryCutoff;
+  $: recorderLimitBytes = locationMemory?.limitBytes ?? (calls?.cutoff?.reason === 'memory' ? calls.cutoff.limit : undefined)
+    ?? limits?.memoryLimitBytes ?? calls?.memoryLimitBytes;
+  $: recorderBudget = recorderLimitBytes != null ? recorderLimitBytes / 1_048_576 : limits?.memoryLimitMiB ?? calls?.memoryLimitMiB;
   $: server = info.server;
   $: runtime = server?.runtime;
   $: sampleCount = data.profile.traces?.count;
+  $: partialLocationTicks = data.profile.locations?.ticks.filter(t => t.partial).length ?? 0;
   $: status = recording?.completed === true ? 'Completed'
     : recording?.completed === false || calls?.cutoff || data.profile.locations?.cutoff ? 'Partial recording' : undefined;
   $: summary = known([
@@ -54,7 +64,8 @@
     { label: 'Recorded on', value: info.source === 'server' ? 'Minecraft server' : info.source === 'client' ? 'Client' : undefined },
     { label: 'Saved by', value: info.exportedBy === 'client' ? 'Client' : undefined },
     { label: 'Recorded duration', value: info.duration != null ? unit(info.duration / 1000, 's') : undefined },
-    { label: 'Recorded ticks', value: count(data.profile.ticks) },
+    { label: 'Recorded ticks', value: partialLocationTicks && data.profile.locations?.ticks.length === data.profile.ticks
+      ? `${count(data.profile.ticks)} (${count(partialLocationTicks)} partial)` : count(data.profile.ticks) },
     { label: 'Timeline ticks', value: data.profile.timelineTicks > 0 ? count(data.profile.timelineTicks) : undefined },
     { label: 'Started', value: date(info.start) },
     { label: 'Owner', value: info.owner.name },
@@ -82,18 +93,25 @@
     { label: 'Tick limit', value: unit(limits?.tickLimitMs ?? calls?.limitMs, 'ms') },
     { label: 'Watchdog limit', value: unit(limits?.hardTickLimitMs ?? calls?.hardLimitMs, 'ms') },
     { label: 'Repeat limit', value: repeats(limits?.maxRepeats ?? calls?.maxRepeats) },
-    { label: 'Memory budget', value: unit(limits?.memoryLimitMiB ?? calls?.memoryLimitMiB, 'MiB') },
+    { label: 'Recording memory budget', value: budgetChanged
+      ? `${unit(totalMemoryAtStart, 'MiB')} at start → ${unit(totalMemoryAtEnd, 'MiB')} at end`
+      : unit(totalMemoryAtEnd, 'MiB') },
+    { label: locationMemory ? 'Locations budget at cutoff' : 'Calls recorder budget',
+      value: recorderBudget !== totalMemoryAtEnd || budgetChanged ? unit(recorderBudget, 'MiB') : undefined },
     { label: 'Heap reserve', value: unit(limits?.heapReserveMiB ?? calls?.heapReserveMiB, 'MiB') },
-    { label: 'Recorder reservation', value: bytes(calls?.reservedBytes) },
+    { label: 'Estimated recorder memory', value: bytes(locationMemory?.reservedBytes ?? calls?.cutoff?.reservedBytes ?? calls?.reservedBytes) },
+    { label: 'Additional memory needed', value: bytes(locationMemory?.requestedBytes) },
     { label: 'Instrumentation coverage', value: recording?.coveragePartial ? 'Partial' : undefined },
     { label: 'Skipped classes', value: count(calls?.skippedClasses ?? data.profile.locations?.skippedClasses) },
     { label: 'Skipped methods', value: count(calls?.skippedMethods) },
     { label: 'Receiver types with uninstrumented bodies', value: data.profile.locations?.uninstrumentedReceiverTypes
       ? count(data.profile.locations.uninstrumentedReceiverTypes) : undefined },
-    { label: 'Late classes instrumented', value: lateClasses ? `${lateClasses.instrumented}/${lateClasses.observed}` : undefined },
+    { label: 'Late classes instrumented', value: lateClasses && !recording?.fixedCaptureHooks ? `${lateClasses.instrumented}/${lateClasses.observed}` : undefined },
+    { label: 'Classes queued during recording', value: recording?.fixedCaptureHooks && lateClasses?.observed ? count(lateClasses.observed) : undefined },
     { label: 'Late-class queue overflow', value: lateClasses?.overflow ? count(lateClasses.overflow) : undefined },
     { label: 'Late classes pending at start', value: lateClasses?.pendingAtStart ? count(lateClasses.pendingAtStart) : undefined },
     { label: 'Prepared modes', value: recording?.agentPrepared },
+    { label: 'Hook installation', value: recording?.noNewHooks ? 'Skipped (no-new-hooks)' : recording?.fixedCaptureHooks ? 'Before recording' : undefined },
     { label: 'Agent tick budget', value: unit(recording?.agentRetransformBudgetMsPerTick, 'ms/t') },
     { label: 'Agent preparation threads', value: count(recording?.agentPrepareThreads) },
     { label: 'Agent tick lag reset', value: flag(recording?.agentResetTickLag) },
@@ -111,11 +129,10 @@
   $: settingFields = known([
     { label: 'Sampling interval', value: settings?.traceIntervalMs != null ? nanos(settings.traceIntervalMs * 1_000_000) : undefined },
     { label: 'Sampling deviation', value: settings?.deviationMs != null ? nanos(settings.deviationMs * 1_000_000) : undefined },
-    { label: 'JVM flags', value: settings?.includeJvmArgs && info.jvmFlagsSanitized ? 'Safe options only' : flag(settings?.includeJvmArgs) },
+    { label: 'JVM flags', value: (info.jvmFlagsIncluded ?? settings?.includeJvmArgs) && info.jvmFlagsSanitized ? 'Safe options only' : flag(info.jvmFlagsIncluded ?? settings?.includeJvmArgs) },
     { label: 'Tick limit', value: unit(settings?.callTraceTickLimitMs, 'ms') },
     { label: 'Repeat limit', value: repeats(settings?.callTraceMaxRepeats) },
     { label: 'Watchdog limit', value: unit(settings?.callTraceHardTickLimitMs, 'ms') },
-    { label: 'Memory budget', value: unit(settings?.callTraceMemoryLimitMiB, 'MiB') },
     { label: 'Heap reserve', value: unit(settings?.callTraceHeapReserveMiB, 'MiB') },
     { label: 'Configured agent tick budget', value: unit(settings?.agentRetransformBudgetMsPerTick, 'ms/t') },
     { label: 'Configured preparation threads', value: count(settings?.agentPrepareThreads) },

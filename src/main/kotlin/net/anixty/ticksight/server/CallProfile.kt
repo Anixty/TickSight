@@ -4,28 +4,40 @@ import net.anixty.ticksight.agent.CallRecorder
 
 internal class CallProfile(
     val targetLabel: String,
-    val limitMs: Int,
-    val maxRepeats: Int,
-    val hardLimitMs: Int,
-    val memoryLimitMiB: Int,
-    val heapReserveMiB: Int
+    private val full: Boolean,
+    private val layers: RecordingLayers
 ) {
-    private val recorder = CallRecorder(
-        limitMs * 1_000_000L, maxRepeats, hardLimitMs * 1_000_000L,
-        memoryLimitMiB * 1_048_576L, heapReserveMiB * 1_048_576L
-    )
+    private var settings = ServerSettings
+    private fun limitsFor(s: ServerSettingsData): CallRecorder.Limits {
+        val total = s.recordingMemoryLimitMiB * 1_048_576L
+        return CallRecorder.Limits(s.callTraceTickLimitMs * 1_000_000L, if (full) -1 else s.callTraceMaxRepeats,
+            s.callTraceHardTickLimitMs * 1_000_000L, total - layers.chunkBudgetBytes(total, locations = false, calls = true),
+            s.callTraceHeapReserveMiB * 1_048_576L)
+    }
+    private var limits = limitsFor(settings)
+    val limitMs get() = settings.callTraceTickLimitMs
+    val maxRepeats get() = limits.maxRepeats()
+    val hardLimitMs get() = settings.callTraceHardTickLimitMs
+    val memoryLimitMiB get() = settings.recordingMemoryLimitMiB
+    val memoryLimitBytes get() = limits.memoryBytes()
+    val heapReserveMiB get() = settings.callTraceHeapReserveMiB
+    private val recorder = CallRecorder(limits)
     private val label = targetLabel
     var cutoff: CallTraceReport.Cutoff? = null
         private set
 
-    fun install(schedule: AgentSchedule) = recorder.install(net.minecraft.server.MinecraftServer::class.java, schedule.work)
-    fun cancelInstall() = recorder.cancelInstall()
     fun activate() = recorder.activate()
     fun use(agent: net.anixty.ticksight.agent.PreparedAgent) = recorder.use(agent)
     fun freeze() = recorder.freeze()
-    fun restore() = recorder.restore()
-    fun restoration() = recorder.restoration()
-    fun beginServerTick() = recorder.beginServerTick()
+    fun beginServerTick() {
+        if (recorder.hasExceededLimit()) return
+        val next = ServerSettings
+        if (next !== settings) {
+            limits = limitsFor(next)
+            settings = next
+        }
+        recorder.beginServerTick(limits)
+    }
     fun beginTarget(tick: Int, targetId: Int): Boolean = recorder.beginTarget(targetId, tick)
     fun endTarget() = recorder.endTarget()
     fun canRecord(): Boolean = !recorder.hasExceededLimit()
@@ -68,6 +80,7 @@ internal class CallProfile(
             objectTicks = targets,
             hardLimitMs = hardLimitMs,
             memoryLimitMiB = memoryLimitMiB,
+            memoryLimitBytes = memoryLimitBytes,
             heapReserveMiB = heapReserveMiB,
             reservedBytes = recorder.reservedBytes(),
             lateClasses = lateClasses()

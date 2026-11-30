@@ -12,7 +12,9 @@ final class LocationCallerRegression {
     private final Point b = exact("one", 2, "block_entity", true);
     private final Point c = exact("one", 3, "block_entity", true);
     private final Object unseen = new Object();
+    private Limits nextLimits;
     private final Bridge bridge = new Bridge() {
+        public Limits windowLimits(Limits previous) { return nextLimits == null ? previous : nextLimits; }
         public boolean isServer(Object candidate) { return candidate == server; }
         public void tickStarted(int tick, long millis, long nanos) {}
         public void tickEnded() {}
@@ -36,6 +38,24 @@ final class LocationCallerRegression {
         new LocationCallerRegression().lateBinding(true);
         new LocationCallerRegression().tasks();
         new LocationCallerRegression(3 * 768).memoryCutoff();
+        new LocationCallerRegression(768).windowLimitChanges();
+    }
+
+    private void windowLimitChanges() {
+        long first = open(SERVER_TICK, null, null);
+        nextLimits = new Limits(1_000 * MS, 16_384, 0);
+        recorder.close(first, false, now += MS);
+        long task = open(TASK, unseen, null);
+        recorder.close(task, false, now += MS);
+        nextLimits = new Limits(1_000 * MS, 768, 0);
+        if (recorder.open(SERVER_TICK, server, null, null, null, now) != 0)
+            throw new AssertionError("lowered budget ignored");
+        var data = recorder.result();
+        if (!"memory".equals(data.cutoff()) || data.windows().size() != 2 || !data.windows().get(1).betweenTicks())
+            throw new AssertionError("live window limit lost the preceding tick or task");
+        MemoryCutoff stop = data.memoryCutoff();
+        if (stop == null || stop.reservedBytes() <= 768 || stop.requestedBytes() != 768 || stop.limitBytes() != 768)
+            throw new AssertionError("wrong counters at reduced window limit: " + stop);
     }
 
     private static Point exact(String dimension, int x, String kind, boolean included) {
@@ -86,7 +106,9 @@ final class LocationCallerRegression {
         recorder.close(actor, false, now);
         interval(ENDPOINT_ARGUMENT, unseen, "unowned", 1);
         recorder.close(tick, true, now);
-        Window window = recorder.result().windows().get(0);
+        Report report = recorder.result();
+        if (report.memoryCutoff() != null) throw new AssertionError("unexpected memory cutoff details");
+        Window window = report.windows().get(0);
         if (!window.partial()) throw new AssertionError("partial window lost");
         checkTotal(window, 27);
         check(window, "direct", 4, b, null);
@@ -158,6 +180,8 @@ final class LocationCallerRegression {
         Window window = report.windows().get(0);
         if (rejected != 0 || !"memory".equals(report.cutoff()) || !window.partial())
             throw new AssertionError("source keys did not respect the capture budget");
+        if (!new MemoryCutoff(3 * 768, 768, 3 * 768).equals(report.memoryCutoff()))
+            throw new AssertionError("wrong counters for rejected work key: " + report.memoryCutoff());
         check(window, "admitted", 4, null, a);
         checkTotal(window, 4);
     }

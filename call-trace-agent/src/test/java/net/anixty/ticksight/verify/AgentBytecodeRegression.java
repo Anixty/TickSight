@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 import net.anixty.ticksight.agent.CallRecorder;
+import net.anixty.ticksight.agent.AgentWork;
 import net.anixty.ticksight.agent.LocationRecorder;
 import net.anixty.ticksight.agent.PreparedAgent;
 import org.objectweb.asm.*;
@@ -151,6 +152,23 @@ public final class AgentBytecodeRegression {
         return count[0];
     }
 
+    private static Class<?> lateEndpoint(Loader loader, String name, boolean eventHandler) {
+        var writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        String parent = "net/minecraft/core/BlockPos";
+        writer.visit(V17, ACC_PUBLIC, "fixture/verified/" + name, null, parent, null);
+        var init = writer.visitMethod(ACC_PUBLIC, "<init>", "()V", null, null);
+        init.visitCode(); init.visitVarInsn(ALOAD, 0);
+        init.visitMethodInsn(INVOKESPECIAL, parent, "<init>", "()V", false);
+        init.visitInsn(RETURN); end(init);
+        var method = writer.visitMethod(ACC_PUBLIC, "getEnergyStored", "()I", null, null);
+        method.visitCode(); method.visitIntInsn(BIPUSH, 37); method.visitInsn(IRETURN); end(method);
+        if (eventHandler) {
+            var event = writer.visitMethod(ACC_PUBLIC | ACC_STATIC, "onTick", "(Lfixture/event/tick/Notice;)V", null, null);
+            event.visitCode(); event.visitInsn(RETURN); end(event);
+        }
+        return loader.define(writer);
+    }
+
     public static void main(String[] args) throws Exception {
         boolean calls = !args[0].equals("locations"), locations = !args[0].equals("calls");
         Loader game = new Loader("normal");
@@ -184,15 +202,31 @@ public final class AgentBytecodeRegression {
             } catch (ReflectiveOperationException error) { throw new AssertionError(error); }
         };
         work.run();
+        game.define(type("fixture/event/tick/Notice"));
+        Object handlerEndpoint = lateEndpoint(game, "HandlerEndpoint", true).getConstructor().newInstance();
         var prepared = new PreparedAgent(calls, locations, 32L << 20);
-        prepared.install(server.getClass(), null);
+        var schedule = new AgentWork(10_000_000L, (stage, status, processed, total) -> {}, null);
+        LiveRestoreBudgetProof.withTickGrants(schedule, () -> prepared.install(server.getClass(), schedule));
         work.run(); // Prepared idle must also link successfully on the first call.
         if (calls) {
             var recorder = new CallRecorder(1_000_000_000L, -1, 2_000_000_000L, 32L << 20, 0);
             recorder.use(prepared); recorder.activate(); recorder.beginServerTick(1);
             require(recorder.beginTarget(1, 1), "missing call target"); work.run();
-            recorder.endTarget(); recorder.endServerTick(); recorder.freeze(); prepared.finishCapture();
+            recorder.endTarget(); recorder.endServerTick();
+            recorder.beginServerTick(new CallRecorder.Limits(1_000_000_000L, 0, 2_000_000_000L, 32L << 20, 0));
+            require(recorder.beginTarget(1, 2), "new call limits lost the existing target"); work.run();
+            recorder.endTarget(); recorder.endServerTick();
+            long retained = recorder.reservedBytes();
+            recorder.beginServerTick(new CallRecorder.Limits(1_000_000_000L, 0, 2_000_000_000L, retained - 1, 0));
+            var stop = recorder.stopInformation();
+            require(stop != null && stop.reason().equals("memory") && stop.limit() == retained - 1
+                    && stop.reservedBytes() == retained, "lower live budget discarded previous reservations");
+            recorder.freeze(); prepared.finishCapture();
             var report = recorder.result();
+            var ticks = report.targets().get(1);
+            require(ticks.size() == 2 && ticks.get(0).calls().stream().noneMatch(call -> call.untracedCalls() > 0)
+                    && ticks.get(1).calls().stream().anyMatch(call -> call.untracedCalls() > 0),
+                    "live repeat limit was not applied at the next tick");
             require(report.skippedClasses() >= 2 && report.skippedMethods() > 0, "omitted loader/method coverage");
             require(report.methods().stream().anyMatch(m -> m.className().equals(normal.getName()) && m.name().equals("value")),
                     "constructor rejection lost its valid sibling");
@@ -222,6 +256,8 @@ public final class AgentBytecodeRegression {
             require(moves[0] == 2 && lookups[0] == 3 && resolved[0] == 1 && recorder.result().cutoff() == null,
                     "missing spatial hook or typed lookup details");
         }
+        RetainedCaptureProof.run(jvm, prepared, schedule, calls, locations, server, level, cap, simple, handlerEndpoint,
+                name -> lateEndpoint(game, name, false), AgentBytecodeRegression::sites);
         List<Class<?>> targets = List.of(normal, hidden, shadow, server.getClass(), entity.getClass(), cap.getClass());
         Map<Class<?>, Integer> installed = new IdentityHashMap<>(), restored = new IdentityHashMap<>();
         var audit = new ClassFileTransformer() {
@@ -238,11 +274,13 @@ public final class AgentBytecodeRegression {
             require(installed.get(hidden) == 0 && installed.get(shadow) == 0, "isolated loader received an agent hook");
             require(installed.get(cap.getClass()) > 0 && installed.get(entity.getClass()) > 0, "missing physical transformation");
             audit.restoring = true;
-            prepared.restore();
+            LiveRestoreBudgetProof.withTickGrants(schedule, prepared::restore);
             for (var entry : installed.entrySet()) if (entry.getValue() > 0)
                 require(Integer.valueOf(0).equals(restored.get(entry.getKey())), "missing clean restore of " + entry.getKey());
         } finally { jvm.removeTransformer(audit); }
         work.run();
+        if (locations && !calls) LiveRestoreBudgetProof.run(jvm, server.getClass(), entity.getClass(), AgentBytecodeRegression::sites);
+        StartupPreparationProof.run(jvm, calls, locations, server, entity.getClass(), AgentBytecodeRegression::sites);
         System.out.println("Verified return slots, normal and exceptional execution, isolated loaders and physical restore: " + args[0]);
     }
 

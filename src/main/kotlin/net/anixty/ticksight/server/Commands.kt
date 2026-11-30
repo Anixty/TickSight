@@ -2,7 +2,6 @@ package net.anixty.ticksight.server
 
 import com.mojang.brigadier.arguments.IntegerArgumentType
 import com.mojang.brigadier.context.CommandContext
-import dev.architectury.utils.GameInstance
 import net.minecraft.commands.CommandSourceStack
 import net.minecraft.commands.Commands
 import net.minecraft.commands.arguments.DimensionArgument
@@ -10,7 +9,6 @@ import net.minecraft.commands.arguments.GameProfileArgument
 import net.minecraft.commands.arguments.coordinates.Vec3Argument
 import net.minecraft.world.phys.Vec3
 import net.anixty.ticksight.TickSight
-import net.anixty.ticksight.net.S2CPacket
 import net.anixty.ticksight.util.MOD_URL_COMPONENT
 
 val TICKSIGHT_COMMAND
@@ -46,13 +44,9 @@ val TICKSIGHT_COMMAND
                 Commands.literal("allow")
                     .then(
                         Commands.argument("player", GameProfileArgument.gameProfile()).executes { ctx ->
-                            GameProfileArgument.getGameProfiles(ctx, "player").forEach { player ->
-                                ServerSettings.allowedPlayers.add(player.id.toString())
-                                GameInstance.getServer()?.playerList?.getPlayer(player.id)?.let {
-                                    TickSight.CHANNEL.sendToPlayer(it, S2CPacket.Availability.Available)
-                                }
-                            }
-                            ServerSettings.sync()
+                            val candidate = settingsForEdit()
+                            GameProfileArgument.getGameProfiles(ctx, "player").forEach { candidate.allowedPlayers.add(it.id.toString()) }
+                            saveSettings(candidate)
                             1
                         }
                     )
@@ -61,13 +55,9 @@ val TICKSIGHT_COMMAND
                 Commands.literal("deny")
                     .then(
                         Commands.argument("player", GameProfileArgument.gameProfile()).executes { ctx ->
-                            GameProfileArgument.getGameProfiles(ctx, "player").forEach { player ->
-                                ServerSettings.allowedPlayers.remove(player.id.toString())
-                                GameInstance.getServer()?.playerList?.getPlayer(player.id)?.let {
-                                    TickSight.CHANNEL.sendToPlayer(it, S2CPacket.Availability.NoPermissions)
-                                }
-                            }
-                            ServerSettings.sync()
+                            val candidate = settingsForEdit()
+                            GameProfileArgument.getGameProfiles(ctx, "player").forEach { candidate.allowedPlayers.remove(it.id.toString()) }
+                            saveSettings(candidate)
                             1
                         }
                     )
@@ -108,7 +98,6 @@ val TICKSIGHT_COMMAND
             .then(
                 Commands.literal("reset").executes { ctx ->
                     resetSettings()
-                    refreshAvailability()
                     ctx.source.sendSuccess({ serverText("text.ticksight.settings_reset") }, false)
                     1
                 }

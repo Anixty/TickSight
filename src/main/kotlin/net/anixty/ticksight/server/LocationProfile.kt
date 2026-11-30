@@ -48,8 +48,12 @@ data class LocationsReport(
     val lateClasses: LateClassCoverage? = null,
     val phases: PhaseReport? = null,
     val spatialGain: List<SpatialGain> = emptyList(),
-    val uninstrumentedReceiverTypes: Int = 0
+    val uninstrumentedReceiverTypes: Int = 0,
+    val memoryCutoff: MemoryCutoff? = null
 ) {
+    @Serializable
+    data class MemoryCutoff(val reservedBytes: Long, val requestedBytes: Long, val limitBytes: Long)
+
     @Serializable
     data class QueueSource(val tick: Int, val betweenTicks: Boolean, val dimension: String,
                            val x: Int, val y: Int, val z: Int, val tasks: Int)
@@ -108,15 +112,16 @@ internal class LocationProfile(
     private val server: MinecraftServer,
     private val area: ProfileArea?,
     private val target: ProfileTarget,
-    memoryBudget: Long,
+    private val memoryBudget: () -> Long,
     private val onStart: (Int, Long, Long) -> Unit,
     private val onEnd: () -> Unit
 ) : Bridge {
+    private var settings = ServerSettings
     private val recorder = LocationRecorder(
         this,
-        ServerSettings.callTraceHardTickLimitMs * 1_000_000L,
-        memoryBudget,
-        ServerSettings.callTraceHeapReserveMiB * 1_048_576L
+        settings.callTraceHardTickLimitMs * 1_000_000L,
+        memoryBudget(),
+        settings.callTraceHeapReserveMiB * 1_048_576L
     )
     private var cacheAccess: CacheAccess? = null
     private val apiNames = IdentityHashMap<Any, String>()
@@ -136,16 +141,18 @@ internal class LocationProfile(
     private val smokeType = SpatialContracts.SMOKE_LOCATIONS.replace('/', '.')
     val cutoff get() = recorder.cutoff()
     fun lateClasses() = recorder.lateClasses().coverage()
-    fun install(schedule: AgentSchedule) = recorder.install(MinecraftServer::class.java, schedule.work)
-    fun cancelInstall() = recorder.cancelInstall()
     fun activate() = recorder.activate()
     fun use(agent: net.anixty.ticksight.agent.PreparedAgent) = recorder.use(agent)
     fun freeze() = recorder.freeze()
-    fun restore() = recorder.restore()
-    fun restoration() = recorder.restoration()
 
     override fun tickStarted(number: Int, millis: Long, nanos: Long) = onStart(number, millis, nanos)
     override fun tickEnded() = onEnd()
+    override fun windowLimits(previous: Limits): Limits {
+        val next = ServerSettings
+        if (next === settings) return previous
+        settings = next
+        return Limits(next.callTraceHardTickLimitMs * 1_000_000L, memoryBudget(), next.callTraceHeapReserveMiB * 1_048_576L)
+    }
     override fun isServer(receiver: Any?): Boolean = receiver === server || when (receiver?.javaClass?.name) {
         "net.minecraft.server.level.ServerChunkCache\$MainThreadExecutor", "net.minecraft.class_3215\$class_4212" -> true
         else -> false
@@ -507,9 +514,12 @@ internal object LocationReportEncoder {
                 }, phase.worlds.mapValues { coverage(it.value) }, key.betweenTicks, key.dispatchRoot)
         }, result.handlerOverflow())
         val spatialGain = spatialGain(tickGain, false) + spatialGain(betweenGain, true)
+        val memoryCutoff = result.memoryCutoff()?.let {
+            LocationsReport.MemoryCutoff(it.reservedBytes(), it.requestedBytes(), it.limitBytes())
+        }
         return LocationProfile.Export(LocationsReport(scoped, coverage(ticks), coverage(between),
             extraBlocks, extraEntities, result.hooks(), result.skippedClasses(), result.cutoff(), queueSources, lateClasses,
-            phaseReport, spatialGain, result.uninstrumentedReceiverTypes()),
+            phaseReport, spatialGain, result.uninstrumentedReceiverTypes(), memoryCutoff),
             blocks.mapKeys { ResourceLocation.tryParse(it.key)!! },
             entities.mapKeys { ResourceLocation.tryParse(it.key)!! })
     }

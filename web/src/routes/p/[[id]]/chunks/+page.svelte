@@ -1,6 +1,6 @@
 <script lang="ts">
   import ResizableTable from '$lib/ResizableTable.svelte';
-  import { notification } from '$lib/stores';
+  import { chunkTeleport } from '$lib/heatmap';
   import { copyTPCommand } from '$lib/utils';
   import { microseconds } from '$lib/profiling';
   import type { PageData } from '../$types';
@@ -40,18 +40,14 @@
     {#if enabled}
       {#each chunks as entry}
         {@const { x, z } = entry.chunk}
-        {@const position = {
-          x: x * 16 + 8,
-          y: 128,
-          z: z * 16 + 8
-        }}
         <tr style="font-size: 1em; border-bottom: 1px solid #404040;">
           <td style="padding-left: 2em;">({x}, {z})</td>
           <td>{microseconds(entry.rate)} μs/t</td>
           <td>
             <button
               style="cursor: pointer; color: lightblue; display: inline-block;"
-              on:click={(_) => copyTPCommand(name, position)}
+              title="Copy teleport to chunk center at your current Y"
+              on:click={() => copyTPCommand(name, chunkTeleport(x, z))}
             >
               Visit
             </button>

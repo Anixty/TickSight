@@ -18,8 +18,6 @@ import net.anixty.ticksight.TickSight
 import net.anixty.ticksight.net.S2CPacket
 import dev.architectury.utils.GameInstance
 import java.math.BigDecimal
-import java.net.URI
-import java.util.UUID
 import kotlin.reflect.KMutableProperty1
 
 private val defaultSettings = ServerSettingsData()
@@ -40,18 +38,15 @@ internal class SettingSpec<T : Any>(
     fun defaultCommand() = "/ticksight set $name ${commandValue(property.get(defaultSettings))}"
     fun current() = display(property.get(ServerSettings))
     fun defaultValue() = display(property.get(defaultSettings))
-    fun node() = Commands.literal(name).then(Commands.argument("value", argument)
+    fun node(commandName: String = name) = Commands.literal(commandName).then(Commands.argument("value", argument)
         .suggests { _, builder -> SharedSuggestionProvider.suggest(choices ?: listOf(commandValue(property.get(defaultSettings))), builder) }
         .executes { ctx -> save(ctx) })
 
     private fun save(ctx: CommandContext<CommandSourceStack>): Int = try {
         val value = parse(ctx.getArgument("value", valueClass))
-        val candidate = ServerSettings.copy(allowedPlayers = ServerSettings.allowedPlayers.toMutableSet())
+        val candidate = settingsForEdit()
         property.set(candidate, value)
-        // Persist before publishing: a failed write leaves the running settings unchanged.
-        candidate.sync()
-        ServerSettings = candidate
-        if (name == "allPlayersAllowed" || name == "allowedPlayers") refreshAvailability()
+        saveSettings(candidate)
         ctx.source.sendSuccess({ serverText(savedMessage, name, current()) }, false)
         1
     } catch (error: IllegalArgumentException) {
@@ -83,31 +78,24 @@ internal val settingSpecs = listOf(
     boolean(ServerSettingsData::allPlayersAllowed, "access"),
     SettingSpec(ServerSettingsData::allowedPlayers, StringArgumentType.string(), String::class.java, "access", { raw ->
         val values = Json.decodeFromString<List<String>>(raw as String)
-        values.map { value ->
-            require(value.matches(Regex("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"))) { "Use a JSON array of player UUIDs." }
-            UUID.fromString(value).toString()
-        }.toMutableSet()
+        values.map(::parsePlayerId).toMutableSet()
     }, { Json.encodeToString(it.toList().sorted()) }, { Json.encodeToString(Json.encodeToString(it.toList().sorted())) }),
     boolean(ServerSettingsData::includeJvmArgs, "uploads"),
     SettingSpec(ServerSettingsData::uploadURL, StringArgumentType.string(), String::class.java, "uploads", { raw ->
         val value = raw as String
-        if (value.isNotEmpty()) {
-            val uri = URI.create(value)
-            require(uri.isAbsolute && uri.scheme.lowercase() in listOf("http", "https") && !uri.host.isNullOrBlank() && uri.fragment == null) {
-                "Use an absolute http(s) URL, or an empty quoted string to disable uploads."
-            }
-        }
+        validateUploadUrl(value)
         value
     }, { Json.encodeToString(it) }, { Json.encodeToString(it) }),
     integer(ServerSettingsData::callTraceTickLimitMs, 1, "calls"),
     integer(ServerSettingsData::callTraceMaxRepeats, -1, "calls"),
-    integer(ServerSettingsData::callTraceHardTickLimitMs, 1, "calls"),
-    integer(ServerSettingsData::callTraceMemoryLimitMiB, 1, "calls"),
-    integer(ServerSettingsData::callTraceHeapReserveMiB, 0, "calls"),
+    integer(ServerSettingsData::callTraceHardTickLimitMs, 1, "recording"),
+    integer(ServerSettingsData::recordingMemoryLimitMiB, 1, "recording"),
+    integer(ServerSettingsData::callTraceHeapReserveMiB, 0, "recording"),
     integer(ServerSettingsData::agentRetransformBudgetMsPerTick, 1, "agent"),
     integer(ServerSettingsData::agentMaxClassesPerBatch, 1, "agent", MAX_AGENT_BATCH_LIMIT),
     integer(ServerSettingsData::agentPrepareThreads, 1, "agent", MAX_AGENT_PREPARE_THREADS),
     integer(ServerSettingsData::agentProgressIntervalSeconds, Int.MIN_VALUE, "agent"),
+    integer(ServerSettingsData::agentReminderIntervalSeconds, 0, "agent"),
     boolean(ServerSettingsData::agentResetTickLag, "agent"),
     SettingSpec(ServerSettingsData::agentPrepareOnStart, StringArgumentType.word(), String::class.java, "agent", { raw ->
         requireNotNull(StartupAgentMode.fromToken(raw as String)) { "Use off, locations, calls or all." }
@@ -117,7 +105,13 @@ internal val settingSpecs = listOf(
     cacheBudget(ServerSettingsData::agentCacheMaxMsPerTick)
 )
 
-internal fun settingsCommand() = Commands.literal("set").also { root -> settingSpecs.forEach { root.then(it.node()) } }
+internal fun settingsCommand() = Commands.literal("set").also { root ->
+    settingSpecs.forEach { setting ->
+        root.then(setting.node())
+        if (setting.name == ServerSettingsData::recordingMemoryLimitMiB.name)
+            root.then(setting.node(LEGACY_RECORDING_MEMORY_SETTING))
+    }
+}
 
 internal fun refreshAvailability() {
     GameInstance.getServer()?.playerList?.players?.forEach { player ->
@@ -128,7 +122,7 @@ internal fun refreshAvailability() {
 
 internal fun configureCommand() = Commands.literal("configure").executes { ctx ->
     ctx.source.sendSuccess({ serverText("text.ticksight.configure_title").copy().withStyle(ChatFormatting.GOLD) }, false)
-    for (section in listOf("sampling", "access", "uploads", "calls", "agent")) {
+    for (section in listOf("recording", "sampling", "access", "uploads", "calls", "agent")) {
         ctx.source.sendSuccess({ serverText("text.ticksight.settings_section_$section").copy().withStyle(ChatFormatting.AQUA) }, false)
         for (setting in settingSpecs.filter { it.section == section }) {
             val hover = serverText("text.ticksight.setting_${setting.name}").copy()

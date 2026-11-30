@@ -141,23 +141,19 @@ class Profiler {
 
     private enum class PreparationPhase { INSTALLING, PREPARED, RESTORING, FAILED }
 
-    private open class AgentState(
+    private class Preparation(
         val server: MinecraftServer,
         val owner: ProfileOwner,
         val modes: AgentModes,
-        val schedule: AgentSchedule,
-        val restore: Runnable,
-        var phase: PreparationPhase
+        val agent: PreparedAgent,
+        val schedule: AgentSchedule
     ) {
-        var restoreRequested = phase == PreparationPhase.RESTORING
+        var phase = PreparationPhase.INSTALLING
+        var restoreRequested = false
         var restoreOwner = owner
         var reminder: AgentReminder? = null
         @Volatile var outcome: AgentInstallation? = null
     }
-
-    private class Preparation(server: MinecraftServer, owner: ProfileOwner, modes: AgentModes,
-                              val agent: PreparedAgent, schedule: AgentSchedule) :
-        AgentState(server, owner, modes, schedule, agent::restore, PreparationPhase.INSTALLING)
 
     private class ProfileRun(
         val server: MinecraftServer,
@@ -169,7 +165,9 @@ class Profiler {
         val area: ProfileArea?,
         val target: ProfileTarget,
         val layers: RecordingLayers,
-        val recordLocations: Boolean
+        val recordLocations: Boolean,
+        val preparation: Preparation?,
+        val noNewHooks: Boolean
     ) {
         val recipientId = owner.playerId
         var startingTick = server.tickCount
@@ -180,14 +178,10 @@ class Profiler {
         var nextCallTargetId = 1
         val serverTraces = TraceMap()
         val tickStarts = TickStartRecorder()
-        private val recordingBudget = ServerSettings.callTraceMemoryLimitMiB * 1_048_576L
-        private val chunkBudget = when {
-            !layers.any -> 0L
-            recordLocations -> recordingBudget / 4
-            else -> minOf(recordingBudget, MAX_PROFILE_BYTES / 4)
-        }
-        val locationBudget = recordingBudget - chunkBudget
-        var chunkTelemetry = layers.read(layers.any) { ChunkTelemetryCollector(area, target, layers, chunkBudget) }
+        private val recordingBudget get() = ServerSettings.recordingMemoryLimitMiB * 1_048_576L
+        private val chunkBudget get() = layers.chunkBudgetBytes(recordingBudget, recordLocations, calls != null)
+        val locationBudget get() = recordingBudget.let { it - layers.chunkBudgetBytes(it, locations = true, calls = false) }
+        var chunkTelemetry = layers.read(layers.any) { ChunkTelemetryCollector(area, target, layers) { chunkBudget } }
         var timer: Timer? = null
         var sampler: Thread? = null
         var phase = Phase.QUEUED
@@ -197,31 +191,30 @@ class Profiler {
         var reportLink: String? = null
         var diagnostics: JsonObject? = null
         var locations: LocationProfile? = null
-        var preparation: Preparation? = null
-        var restoration: AgentState? = null
-        var agentSchedule: AgentSchedule? = null
-        val retransformBudgetMs = ServerSettings.agentRetransformBudgetMsPerTick
-        val resetAgentTickLag = ServerSettings.agentResetTickLag
+        @Volatile var captureReleased = false
         @Volatile var installation: AgentInstallation? = null
         val usesAgent get() = calls != null || recordLocations
-        var reminder: AgentReminder? = null
     }
 
     // Changed only on the server thread. The report worker receives a stopped run.
     private var run: ProfileRun? = null
-    private var agentState: AgentState? = null
-    private val prepared get() = agentState as? Preparation
+    private var agentState: Preparation? = null
     private var pendingAgent: AgentRequest? = null
     private val attaching = AtomicBoolean()
     @Volatile private var jvmStopping = false
+    @Volatile private var startupServer: MinecraftServer? = null
     private var integratedCleanup: Thread? = null
     internal val isBusy: Boolean get() = jvmStopping || run != null || pendingAgent != null || agentState?.let {
         it.phase == PreparationPhase.INSTALLING || it.phase == PreparationPhase.RESTORING
     } == true
 
     internal fun acceptsPreparedMode(mode: AgentModes) = agentState?.let {
-        it is Preparation && it.phase != PreparationPhase.FAILED && it.modes.includes(mode)
+        it.phase != PreparationPhase.FAILED && !it.restoreRequested && it.modes.includes(mode)
     } != false
+
+    internal fun isReadyFor(mode: AgentModes) = agentState?.let {
+        it.phase == PreparationPhase.PREPARED && !it.restoreRequested && it.modes.includes(mode)
+    } == true
 
     private fun activeAgentMode(): String = when {
         run?.phase != Phase.COLLECTING -> serverText("text.ticksight.agent_no_recording").string
@@ -294,17 +287,56 @@ class Profiler {
         return Component.empty().append(agent).append(" ").append(cacheStatus(status))
     }
 
+    private class AgentTransition(val server: MinecraftServer, val schedule: AgentSchedule,
+                                  val mode: AgentModes, val restoring: Boolean)
+
+    private fun currentTransition(): AgentTransition? {
+        val current = run
+        if (current != null && current.phase == Phase.INSTALLING && current.installation == null) {
+            current.preparation?.let { state ->
+                val mode = if (current.recordLocations) AgentModes.LOCATIONS else AgentModes.CALLS
+                return AgentTransition(current.server, state.schedule, mode, state.restoreRequested)
+            }
+        }
+        val state = agentState ?: return null
+        if (state.outcome != null || (state.phase != PreparationPhase.INSTALLING && state.phase != PreparationPhase.RESTORING)) return null
+        return AgentTransition(state.server, state.schedule, state.modes,
+            state.phase == PreparationPhase.RESTORING || state.restoreRequested)
+    }
+
+    internal fun stopAgentTransition(server: MinecraftServer): Component {
+        if (pendingAgent?.server === server && pendingAgent !== cacheRequest && cancelAgentRequest())
+            return serverText("text.ticksight.agent_attach_cancelled")
+        val transition = currentTransition()?.takeIf { it.server === server }
+            ?: return serverText("text.ticksight.agent_no_transition")
+        transition.schedule.work.pause()
+        return agentInstallationStatus()
+    }
+
+    internal fun resumeAgentTransition(server: MinecraftServer): Component {
+        val transition = currentTransition()?.takeIf { it.server === server && it.schedule.work.isPauseRequested }
+            ?: return serverText("text.ticksight.agent_no_paused_transition")
+        transition.schedule.work.resume()
+        return agentInstallationStatus()
+    }
+
     private fun agentInstallationStatus(): Component {
         pendingAgent?.let { return serverText("text.ticksight.agent_status_attaching", it.mode.label()) }
+        currentTransition()?.let { transition ->
+            val work = transition.schedule.work
+            val phase = if (transition.restoring) "restoring" else "installing"
+            val status = Component.empty().append(serverText("text.ticksight.agent_status_$phase", transition.mode.label()))
+            if (work.isPauseRequested) {
+                val key = if (work.isPaused) "agent_transition_paused" else "agent_transition_stopping"
+                return status.append(" ").append(serverText("text.ticksight.$key"))
+            }
+            return status.append(" ").append(serverText("text.ticksight.agent_status_budget", transition.schedule.budgetMs))
+        }
         val state = agentState
         if (state != null) {
-            val phase = state.phase.name.lowercase(Locale.ROOT)
+            val restoringInstall = state.restoreRequested && state.phase == PreparationPhase.INSTALLING
+            val phase = if (restoringInstall) "restoring" else state.phase.name.lowercase(Locale.ROOT)
             return serverText("text.ticksight.agent_status_$phase", state.modes.label(), activeAgentMode())
-        }
-        val current = run
-        if (current?.usesAgent == true) {
-            val mode = if (current.calls != null) AgentModes.CALLS else AgentModes.LOCATIONS
-            return serverText("text.ticksight.agent_status_temporary", mode.label(), activeAgentMode())
         }
         return serverText("text.ticksight.agent_status_idle")
     }
@@ -314,9 +346,40 @@ class Profiler {
     }
 
     internal fun prepareOnStart(server: MinecraftServer, modes: AgentModes) {
-        val owner = ProfileOwner(ProfileOwner.Kind.AUTOMATION, "Server startup")
-        val result = prepareAgent(server, owner, modes)
-        announce(server, owner.playerId, result.message, error = !result.success)
+        val existing = agentState
+        if (existing?.server === server && existing.phase == PreparationPhase.PREPARED && existing.modes.includes(modes)) return
+        val started = System.nanoTime()
+        startupServer = server
+        try {
+            check(!isBusy && agentState == null) { "Another agent operation is active" }
+            check(ServerSettings.recordingMemoryLimitMiB > 0) { "recordingMemoryLimitMiB must be positive" }
+            TickSight.LOGGER.info("TickSight startup preparation started: {}", modes.command)
+            val attached = AgentAccess.attach { jvmStopping || !server.isRunning }
+            check(attached == AgentAccess.State.READY) { attachError(attached).message.string }
+            integratedCleanup?.join()
+            installStartupAgent(server, modes)
+            TickSight.LOGGER.info("TickSight startup preparation READY: {} ({} ms)", modes.command,
+                (System.nanoTime() - started) / 1_000_000L)
+        } catch (failure: Exception) {
+            if (failure is InterruptedException) Thread.currentThread().interrupt()
+            throw startupFailure(modes, failure)
+        } catch (failure: LinkageError) {
+            throw startupFailure(modes, failure)
+        } finally {
+            startupServer = null
+        }
+    }
+
+    private fun startupFailure(modes: AgentModes, cause: Throwable) = IllegalStateException(
+        "TickSight could not prepare ${modes.command} during startup. " +
+            "Check the cause below, or set agentPrepareOnStart to off in config/ticksight.json.", cause)
+
+    private fun installStartupAgent(server: MinecraftServer, modes: AgentModes) {
+        val state = newPreparation(server, ProfileOwner(ProfileOwner.Kind.AUTOMATION, "Server startup"), modes)
+        state.agent.installAtStartup(MinecraftServer::class.java, state.schedule.work) { jvmStopping || !server.isRunning }
+        state.phase = PreparationPhase.PREPARED
+        state.reminder = AgentReminder(ServerSettings.agentReminderIntervalSeconds)
+        agentState = state
     }
 
     internal fun withAgent(
@@ -402,16 +465,11 @@ class Profiler {
             }
         }
         if (run != null) return AgentCommandResult(serverText("text.ticksight.profile_busy"), false)
-        if (ServerSettings.callTraceMemoryLimitMiB < 1)
+        if (ServerSettings.recordingMemoryLimitMiB < 1)
             return AgentCommandResult(serverText("text.ticksight.call_trace_bad_budget"), false)
         val state: Preparation
         try {
-            val agent = PreparedAgent(modes.calls, modes.locations, ServerSettings.callTraceMemoryLimitMiB * 1_048_576L)
-            val progress = agentProgress(server) { stage ->
-                if (stage == "restore") prepared?.restoreOwner ?: owner else owner
-            }
-            val schedule = AgentSchedule(server, ServerSettings.agentRetransformBudgetMsPerTick, ServerSettings.agentResetTickLag, progress)
-            state = Preparation(server, owner, modes, agent, schedule)
+            state = newPreparation(server, owner, modes)
             agentState = state
         } catch (failure: RuntimeException) {
             TickSight.LOGGER.error("Could not prepare the TickSight agent", failure)
@@ -430,38 +488,42 @@ class Profiler {
         return AgentCommandResult(serverText("text.ticksight.agent_prepare_started", modes.label()))
     }
 
+    private fun newPreparation(server: MinecraftServer, owner: ProfileOwner, modes: AgentModes): Preparation {
+        val agent = PreparedAgent(modes.calls, modes.locations, ServerSettings.recordingMemoryLimitMiB * 1_048_576L)
+        val progress = agentProgress(server) { stage ->
+            if (stage == "restore") agentState?.restoreOwner ?: owner else owner
+        }
+        return Preparation(server, owner, modes, agent, AgentSchedule(server, ServerSettings.agentResetTickLag, progress))
+    }
+
     internal fun restorePreparation(server: MinecraftServer, owner: ProfileOwner): AgentCommandResult {
         if (cancelAgentRequest()) return AgentCommandResult(serverText("text.ticksight.agent_attach_cancelled"))
         val state = agentState
         val current = run
-        if (state == null) {
-            if (current?.usesAgent == true) {
-                requestFinish(current, "stopped")
-                return AgentCommandResult(serverText("text.ticksight.agent_restore_started"))
-            }
-            return AgentCommandResult(serverText("text.ticksight.agent_status_idle"))
-        }
-        if (state.server !== server || current != null && current.preparation !== state && current.restoration !== state)
+        val stoppedWork = currentTransition()?.takeIf { it.server === server && it.schedule.work.isPauseRequested }?.schedule?.work
+        if (state == null) return AgentCommandResult(serverText("text.ticksight.agent_status_idle"))
+        if (state.server !== server || current != null && current.preparation !== state)
             return AgentCommandResult(serverText("text.ticksight.profile_busy"), false)
-        if (state.restoreRequested && state.phase != PreparationPhase.FAILED)
+        if (state.restoreRequested && state.phase != PreparationPhase.FAILED) {
+            stoppedWork?.resume()
             return AgentCommandResult(serverText("text.ticksight.agent_restore_started"))
+        }
         state.restoreOwner = owner
         state.restoreRequested = true
         state.reminder = null
-        when {
-            current?.phase == Phase.EXPORTING -> beginManualRestore(state)
-            current != null -> requestFinish(current, "stopped")
-            state is Preparation && state.phase == PreparationPhase.INSTALLING -> state.agent.cancelInstall()
-            else -> beginManualRestore(state)
-        }
+        if (current != null && current.phase != Phase.EXPORTING) requestFinish(current, "stopped")
+        if (state.phase == PreparationPhase.INSTALLING) state.agent.cancelInstall()
+        else if (run == null || current?.captureReleased == true) beginManualRestore(state)
+        // Mark installation cancelled before releasing any paused worker into rollback.
+        stoppedWork?.resume()
         return AgentCommandResult(serverText("text.ticksight.agent_restore_started"))
     }
 
-    private fun beginManualRestore(state: AgentState) {
+    private fun beginManualRestore(state: Preparation) {
         state.phase = PreparationPhase.RESTORING
         state.outcome = null
         thread(isDaemon = true, name = "TickSight agent restore") {
-            state.outcome = agentOperation { state.restore.run() }
+            state.outcome = agentOperation { state.agent.restore() }
         }
     }
 
@@ -482,6 +544,8 @@ class Profiler {
     private fun pollPreparation(server: MinecraftServer) {
         val state = agentState ?: return
         if (state.server !== server) return
+        if (state.restoreRequested && (state.phase == PreparationPhase.PREPARED || state.phase == PreparationPhase.FAILED) &&
+            (run == null || run?.captureReleased == true)) beginManualRestore(state)
         if (state.phase != PreparationPhase.PREPARED && state.phase != PreparationPhase.FAILED) state.schedule.tick()
         val outcome = state.outcome
         if (outcome != null) {
@@ -496,7 +560,7 @@ class Profiler {
                     beginManualRestore(state)
                 } else {
                     state.phase = PreparationPhase.PREPARED
-                    state.reminder = AgentReminder()
+                    state.reminder = AgentReminder(ServerSettings.agentReminderIntervalSeconds)
                     announce(server, state.owner.playerId, agentStatus())
                 }
             } else if (state.phase == PreparationPhase.RESTORING) {
@@ -505,12 +569,14 @@ class Profiler {
                     announce(server, state.restoreOwner.playerId, serverText("text.ticksight.agent_status_idle"))
                 } else {
                     state.phase = PreparationPhase.FAILED
+                    state.restoreRequested = false
                     TickSight.LOGGER.error("Could not restore the TickSight agent", outcome.failure)
                     announce(server, state.restoreOwner.playerId, serverText("text.ticksight.agent_restore_failed"), error = true)
                 }
             }
         }
-        if (state.phase == PreparationPhase.PREPARED && state.reminder?.due(System.nanoTime()) == true) {
+        if (state.phase == PreparationPhase.PREPARED &&
+            state.reminder?.due(System.nanoTime(), ServerSettings.agentReminderIntervalSeconds) == true) {
             announce(server, null, serverText("text.ticksight.agent_reminder", state.modes.label(), activeAgentMode()))
         }
     }
@@ -627,57 +693,32 @@ class Profiler {
         area: ProfileArea? = null,
         target: ProfileTarget = ProfileTarget.AllObjects,
         layers: RecordingLayers = RecordingLayers(),
-        locations: Boolean = false
+        locations: Boolean = false,
+        noNewHooks: Boolean = false
     ): Boolean {
         if (isBusy || duration.amount <= 0) return false
-        if ((calls != null || locations) && agentState?.phase == PreparationPhase.FAILED) return false
-        val current = ProfileRun(server, owner, duration, sample, peak, calls, area, target, layers, locations)
-        if (current.usesAgent) current.preparation = prepared
+        val mode = if (locations) AgentModes.LOCATIONS else if (calls != null) AgentModes.CALLS else null
+        if (noNewHooks && (mode == null || !isReadyFor(mode))) return false
+        if (mode != null && !acceptsPreparedMode(mode)) return false
+        if (mode != null && agentState == null && !prepareConnectedAgent(server, owner, mode).success) return false
+        val current = ProfileRun(server, owner, duration, sample, peak, calls, area, target, layers, locations,
+            if (mode == null) null else checkNotNull(agentState), noNewHooks)
         run = current
         // Start between ticks when we need the entire tick or enforce its budget.
         if (!duration.inTicks && calls == null && !locations) beginCollection(current)
         return true
     }
 
-    private fun installAgent(current: ProfileRun) {
-        current.phase = Phase.INSTALLING
-        val schedule: AgentSchedule
-        try {
-            val owner = current.owner
-            schedule = AgentSchedule(current.server, current.retransformBudgetMs, current.resetAgentTickLag,
-                agentProgress(current.server) { owner })
-            current.agentSchedule = schedule
-            if (current.recordLocations) {
-                current.locations = newLocationProfile(current)
-            }
-        } catch (failure: RuntimeException) {
-            failStart(current, failure)
-            return
-        } catch (failure: LinkageError) {
-            failStart(current, failure)
-            return
-        }
-        val previousWorld = integratedCleanup
-        thread(isDaemon = true, name = "TickSight agent install") {
-            current.installation = agentOperation {
-                previousWorld?.join()
-                current.calls?.install(schedule)
-                current.locations?.install(schedule)
-            }
-        }
-    }
-
     private fun newLocationProfile(current: ProfileRun) =
-        LocationProfile(current.server, current.area, current.target, current.locationBudget,
+        LocationProfile(current.server, current.area, current.target, { current.locationBudget },
             { tick, millis, nanos -> current.tickStarts.record(tick, millis, nanos) },
             { if (run === current) finishAtBoundary(current) })
 
-    private fun refreshPreparedLocations(current: ProfileRun, state: Preparation) {
+    private fun refreshBeforeCapture(current: ProfileRun, state: Preparation) {
         current.phase = Phase.INSTALLING
-        current.agentSchedule = state.schedule
         try {
             thread(isDaemon = true, name = "TickSight agent refresh") {
-                current.installation = agentOperation { state.agent.refreshLocations { current.finishRequested } }
+                current.installation = agentOperation { state.agent.refreshPending { current.finishRequested } }
             }
         } catch (failure: RuntimeException) {
             failStart(current, failure)
@@ -701,13 +742,20 @@ class Profiler {
             current.calls?.activate()
             current.locations?.activate()
             if (!current.recordLocations) ProfilingGate.setRunning(true)
-            if (current.usesAgent && current.preparation == null) current.reminder = AgentReminder()
         } catch (failure: RuntimeException) {
             failStart(current, failure)
             return
         } catch (failure: LinkageError) {
             failStart(current, failure)
             return
+        }
+
+        if (current.usesAgent) {
+            val unit = if (current.duration.inTicks) "_ticks" else ""
+            val calls = current.calls
+            val message = if (calls == null) serverText("text.ticksight.locations_started$unit", current.duration.amount)
+                else serverText("text.ticksight.call_trace_started$unit", calls.targetLabel, current.duration.amount, calls.limitMs)
+            announce(current, message)
         }
 
         if (current.sample) {
@@ -732,24 +780,36 @@ class Profiler {
 
     private fun failStart(current: ProfileRun, failure: Throwable) {
         TickSight.LOGGER.error("Could not start the TickSight agent recording", failure)
-        current.preparation?.let { retirePreparation(it, current.owner) }
-        stopCollection(current)
+        current.preparation?.takeIf { !it.restoreRequested && it.phase == PreparationPhase.PREPARED }?.let {
+            // A failed refresh or activation has unknown coverage. Keep the hooks for explicit cleanup.
+            it.phase = PreparationPhase.FAILED
+            it.reminder = null
+        }
+        val stopped = agentOperation { stopCollection(current) }
+        current.phase = Phase.EXPORTING
         announce(current, serverText("text.ticksight.agent_start_failed"), error = true)
-        val finishAgent = finishAgentOperation(current)
-        thread(isDaemon = true, name = "TickSight agent restore") {
-            finishAgent()
-            current.server.execute { if (run === current) run = null }
+        thread(isDaemon = true, name = "TickSight capture cleanup") {
+            val cleanup = finishAgentCapture(current)
+            current.server.execute {
+                stopped.failure?.let { captureCleanupFailed(current, it) }
+                cleanup.failure?.let { captureCleanupFailed(current, it) }
+                if (run === current) run = null
+            }
         }
     }
 
     internal fun stop(): Boolean = cancelAgentRequest() || run?.let { requestFinish(it, "stopped") } == true
+
+    internal fun samplingSettingsChanged() {
+        run?.sampler?.let(java.util.concurrent.locks.LockSupport::unpark)
+    }
 
     private fun requestFinish(current: ProfileRun, reason: String): Boolean {
         if (run !== current || current.phase == Phase.EXPORTING || current.finishRequested) return false
         current.finishRequested = true
         current.finishReason = reason
         current.timer?.cancel()
-        if (current.phase == Phase.INSTALLING) cancelInstallation(current)
+        if (current.phase == Phase.QUEUED && current.usesAgent) run = null
         return true
     }
 
@@ -758,7 +818,7 @@ class Profiler {
         agentState?.takeIf { it.server === server && (it.phase == PreparationPhase.INSTALLING || it.phase == PreparationPhase.RESTORING) }
             ?.schedule?.beforeTick()
         val current = run ?: return
-        if (current.server === server && current.phase == Phase.INSTALLING) current.agentSchedule?.beforeTick()
+        if (current.server === server && current.phase == Phase.INSTALLING) current.preparation?.schedule?.beforeTick()
         if (current.server === server && current.phase == Phase.COLLECTING && !current.recordLocations) {
             // Forge PRE can precede tickCount++, while Fabric/NeoForge PRE follows it.
             // Capture the clock here; an object hook or POST binds the final game tick number.
@@ -779,12 +839,8 @@ class Profiler {
         pollPreparation(server)
         val current = run ?: return
         if (current.server !== server) return
-        if (current.phase != Phase.COLLECTING) current.agentSchedule?.tick()
+        if (current.phase == Phase.INSTALLING) current.preparation?.schedule?.tick()
         if (current.phase == Phase.EXPORTING) return
-        if (current.reminder?.due(System.nanoTime()) == true) {
-            val mode = if (current.calls != null) AgentModes.CALLS else AgentModes.LOCATIONS
-            announce(server, null, serverText("text.ticksight.agent_reminder_temporary", mode.label()))
-        }
         if (current.phase == Phase.COLLECTING) current.chunkTelemetry?.capture(server, reportTick(current))
         if (current.phase == Phase.COLLECTING && current.calls?.endServerTick(reportTick(current)) == true) {
             requestFinish(current, "limit")
@@ -805,9 +861,8 @@ class Profiler {
                 failStart(current, installation.failure)
                 return
             }
-            if (current.preparation != null) current.agentSchedule = null
             if (!current.finishRequested) beginCollection(current)
-            else finishCollection(current)
+            else run = null
             return
         }
         if (current.locations?.cutoff != null) requestFinish(current, "limit")
@@ -818,9 +873,14 @@ class Profiler {
             if (tickLimitReached && current.finishReason == null) current.finishReason = "duration"
             finishCollection(current)
         } else if (current.phase == Phase.QUEUED) {
-            if (current.usesAgent && current.preparation == null) installAgent(current)
-            else if (current.recordLocations && current.preparation?.agent?.hasPendingDefinitions() == true)
-                refreshPreparedLocations(current, checkNotNull(current.preparation))
+            val state = current.preparation
+            if (state != null && (state !== agentState || state.restoreRequested || state.phase == PreparationPhase.FAILED)) {
+                run = null
+                return
+            }
+            if (state != null && state.phase != PreparationPhase.PREPARED) return
+            if (state != null && !current.noNewHooks && state.agent.hasPendingDefinitions())
+                refreshBeforeCapture(current, state)
             else beginCollection(current)
         }
     }
@@ -835,47 +895,43 @@ class Profiler {
         cancelAgentRequest()
         val state = agentState
         state?.schedule?.shutdown()
-        if (state is Preparation && state.phase == PreparationPhase.INSTALLING) state.agent.cancelInstall()
+        if (state?.phase == PreparationPhase.INSTALLING) state.agent.cancelInstall()
         val current = run
         if (current != null) {
-            current.agentSchedule?.shutdown()
-            if (current.phase == Phase.INSTALLING) cancelInstallation(current)
+            current.finishRequested = true
             stopCollection(current)
         }
         state?.reminder = null
         if (!jvmExit && state != null) {
             integratedCleanup = thread(isDaemon = true, name = "TickSight agent restore") {
-                val result = agentOperation { state.restore.run() }
+                val result = agentOperation { state.agent.restore() }
                 result.failure?.let { TickSight.LOGGER.error("Could not restore the TickSight agent on shutdown", it) }
-            }
-        } else if (!jvmExit && current?.usesAgent == true) {
-            integratedCleanup = thread(isDaemon = true, name = "TickSight agent restore") {
-                val result = agentOperation { current.calls?.restore(); current.locations?.restore() }
-                result.failure?.let { reportRestoreFailure(current, it) }
             }
         }
         run = null
         agentState = null
     }
 
-    private fun cancelInstallation(current: ProfileRun) {
-        if (current.preparation != null) {
-            current.finishRequested = true
-            return
+    private fun uploadProfile(current: ProfileRun, file: Path, cutoffReason: String?): String? {
+        val destination = ServerSettings.uploadURL
+        val reason = cutoffReason?.let {
+            when (it) {
+                "memory", "heap", "tick_time", "hard_tick_time", "report_size", "capture_error",
+                "capture_cleanup_failed", "receiver_install_failed", "receiver_install_budget" ->
+                    serverText("text.ticksight.cutoff_reason_$it")
+                else -> Component.literal(it)
+            }
         }
-        current.calls?.cancelInstall()
-        current.locations?.cancelInstall()
-    }
-
-    private fun uploadProfile(file: Path): String? {
-        if (ServerSettings.uploadURL.isEmpty()) {
+        if (destination.isEmpty()) {
+            if (reason != null) announce(current, serverText("text.ticksight.profile_local_only_cutoff", reason))
             TickSight.LOGGER.info("uploadURL not set, skipping upload")
             return null
         }
 
-        TickSight.LOGGER.info("Attempting to upload profile")
+        announce(current, if (reason == null) serverText("text.ticksight.profile_upload_started")
+            else serverText("text.ticksight.profile_upload_started_cutoff", reason))
         return try {
-            val profileURL = ProfileUpload.upload(ServerSettings.uploadURL, file)
+            val profileURL = ProfileUpload.upload(destination, file)
             TickSight.LOGGER.info("Profile uploaded to $profileURL")
 
             profileURL
@@ -887,7 +943,6 @@ class Profiler {
 
     private fun stopCollection(current: ProfileRun) {
         current.tickStarts.freeze()
-        current.reminder = null
         if (current.phase == Phase.COLLECTING) {
             if (!current.recordLocations) ProfilingGate.setRunning(false)
             current.calls?.freeze()
@@ -899,42 +954,16 @@ class Profiler {
         current.phase = Phase.EXPORTING
     }
 
-    /** Select the operation on the server thread. Report export can outlive a failed restoration and its retry. */
-    private fun finishAgentOperation(current: ProfileRun): () -> Boolean {
-        val preparation = current.preparation
-        if (preparation != null && preparation.phase != PreparationPhase.RESTORING) return {
-            val outcome = agentOperation { if (!jvmStopping) preparation.agent.finishCapture() }
-            outcome.failure?.let { reportRestoreFailure(current, it) }
-            outcome.failure == null
-        }
-        val state = preparation ?: run {
-            val schedule = current.agentSchedule ?: return { true }
-            val restore = current.calls?.restoration() ?: current.locations?.restoration() ?: return { true }
-            val mode = if (current.calls != null) AgentModes.CALLS else AgentModes.LOCATIONS
-            AgentState(current.server, current.owner, mode, schedule, restore, PreparationPhase.RESTORING).also {
-                current.restoration = it
-                current.agentSchedule = null
-                agentState = it
-            }
-        }
-        return {
-            val outcome = agentOperation { if (!jvmStopping) state.restore.run() }
-            state.outcome = outcome
-            outcome.failure == null
-        }
+    private fun finishAgentCapture(current: ProfileRun) = agentOperation {
+        if (!jvmStopping) current.preparation?.agent?.finishCapture()
     }
 
-    private fun retirePreparation(state: Preparation, owner: ProfileOwner) {
-        if (!state.restoreRequested) state.restoreOwner = owner
-        state.restoreRequested = true
-        state.reminder = null
-        state.phase = PreparationPhase.RESTORING
-        state.outcome = null
-    }
-
-    private fun reportRestoreFailure(current: ProfileRun, failure: Throwable) {
-        TickSight.LOGGER.error("Could not restore all TickSight agent transformations", failure)
-        announce(current, serverText("text.ticksight.agent_restore_failed"), error = true)
+    private fun captureCleanupFailed(current: ProfileRun, failure: Throwable) {
+        val state = current.preparation ?: return
+        if (agentState !== state) return
+        TickSight.LOGGER.error("Could not finalize the TickSight capture", failure)
+        if (state.phase == PreparationPhase.PREPARED && !state.restoreRequested) state.phase = PreparationPhase.FAILED
+        announce(current, serverText("text.ticksight.agent_capture_cleanup_failed"), error = true)
     }
 
     private fun finishCollection(current: ProfileRun) {
@@ -951,18 +980,14 @@ class Profiler {
             current.peakMode, current.calls, current.area, current.target, started = false, layers = current.layers,
             locations = current.recordLocations)
         current.locations?.cutoff?.let { TickSight.LOGGER.info("Location recording stopped: {}, server_ticks={}", it, ticks) }
-        current.preparation?.let { state ->
-            val reason = current.calls?.cutoff?.reason ?: current.locations?.cutoff
-            if (state.restoreRequested || reason == "capture_error" || reason == "memory" || reason == "heap")
-                retirePreparation(state, current.owner)
-        }
         stopCollection(current)
         TickSight.CHANNEL.sendToPlayers(current.recipients(), S2CPacket.ProfilingCompleted)
         val calls = current.calls
         calls?.cutoff?.let { cutoff ->
             val limitMessage = when (cutoff.reason) {
                 "hard_tick_time" -> serverText("text.ticksight.call_trace_hard_limit", cutoff.tick, calls.hardLimitMs)
-                "memory" -> serverText("text.ticksight.call_trace_memory_limit", cutoff.tick, calls.memoryLimitMiB)
+                "memory" -> serverText("text.ticksight.call_trace_memory_limit", cutoff.tick,
+                    java.math.BigDecimal.valueOf((cutoff.limit ?: calls.memoryLimitBytes) / 1_048_576.0).stripTrailingZeros().toPlainString())
                 "heap" -> serverText("text.ticksight.call_trace_heap_limit", cutoff.tick, calls.heapReserveMiB)
                 "report_size" -> serverText("text.ticksight.call_trace_report_limit", cutoff.tick)
                 "capture_error" -> serverText("text.ticksight.call_trace_capture_failed", cutoff.tick)
@@ -975,13 +1000,14 @@ class Profiler {
             val error = limitMessage.copy().withStyle(ChatFormatting.RED)
             current.recipients().forEach { it.sendSystemMessage(error) }
         }
-        val schedule = current.preparation?.schedule ?: current.agentSchedule
-        val finishAgent = finishAgentOperation(current)
+        val schedule = current.preparation?.schedule
         thread(isDaemon = true, name = "TickSight report") {
             var result: S2CPacket.ProfilingResult? = null
             try {
-                val restored = finishAgent()
-                val cutoffReason = if (!restored) "restore_failed" else calls?.cutoff?.reason ?: current.locations?.cutoff
+                val cleanup = finishAgentCapture(current)
+                cleanup.failure?.let { failure -> server.execute { captureCleanupFailed(current, failure) } }
+                val cutoffReason = calls?.cutoff?.reason ?: current.locations?.cutoff ?:
+                    if (cleanup.failure != null) "capture_cleanup_failed" else null
                 val late = calls?.lateClasses() ?: current.locations?.lateClasses()
                 val lateOverflow = late?.overflow ?: 0
                 val lateDeferred = late?.deferred == true && (late.observed > 0 || late.pendingAtStart > 0)
@@ -992,10 +1018,18 @@ class Profiler {
                 val receiverGap = (locations?.coverage?.uninstrumentedReceiverTypes ?: 0) > 0
                 val snapshot = buildJsonObject {
                     initialSnapshot.forEach { (key, value) -> put(key, value) }
+                    val finalSettings = measurementSettings(ServerSettings)
+                    if (initialSnapshot["settings"] != null && initialSnapshot["settings"] != finalSettings)
+                        put("settingsAtEnd", finalSettings)
                     put("recording", buildJsonObject {
                         initialSnapshot["recording"]?.let { (it as JsonObject).forEach { (key, value) -> put(key, value) } }
+                        if (calls != null) put("calls", callLimits(calls))
+                        if (current.usesAgent) {
+                            put("noNewHooks", current.noNewHooks)
+                            put("fixedCaptureHooks", true)
+                        }
                         put("stopReason", cutoffReason ?: current.finishReason ?: "stopped")
-                        put("completed", collected && current.finishReason == "duration" && cutoffReason == null && lateOverflow == 0)
+                        put("completed", collected && current.finishReason == "duration" && cutoffReason == null)
                         if (lateOverflow > 0 || lateDeferred || receiverGap || chunks?.truncated != null)
                             put("coveragePartial", true)
                         if (schedule != null) {
@@ -1015,11 +1049,13 @@ class Profiler {
                 current.entities.clear()
                 current.blocks.clear()
                 current.serverTraces.children.clear()
+                // The report owns its data now. An explicit restore can proceed during upload.
+                current.captureReleased = true
                 val diagnostics = getDiagnostics(current.owner, current.startedAt, duration, snapshot)
                 TickSight.LOGGER.info("Profiler ran for $ticks ticks, sending data")
                 val file = ProfileArchive.write(data, diagnostics)
                 current.savedReport = file
-                val link = uploadProfile(file)
+                val link = uploadProfile(current, file, cutoffReason)
                 if (link != null && cutoffReason == null) {
                     if (ProfileArchive.remove(file)) current.savedReport = null
                     else ProfileArchive.prune()
@@ -1070,6 +1106,7 @@ class Profiler {
     private fun announce(server: MinecraftServer, owner: UUID?, message: Component, error: Boolean = false,
                          pending: AtomicReference<Runnable?>? = null) {
         if (error) TickSight.LOGGER.error(message.string) else TickSight.LOGGER.info(message.string)
+        if (startupServer === server) return
         val delivery = Runnable {
             if (jvmStopping) return@Runnable
             val styled = if (error) message.copy().withStyle(ChatFormatting.RED) else message

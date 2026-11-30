@@ -1,6 +1,7 @@
 package net.anixty.ticksight.agent;
 
 import fixture.ticksight.ShutdownTarget;
+import fixture.ticksight.PrepareTargets;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Proxy;
@@ -12,6 +13,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** JDK-only cancellation and rollback regression for the tick hook install path. */
@@ -49,12 +51,17 @@ public final class AgentCancellationRegression {
         freshSafePostBootstrapsDespiteHistoricalDebt();
         unsafeAndStalePostsStayGated();
         ordinaryBulkDoesNotUseBootstrapGrant();
+        budgetChangesOnRealGrants();
+        liveRestoreWaitsForTicks();
+        cancelledStartupRollsBackWithoutTicks();
+        pauseDuringParallelInstallKeepsItsQueue();
         cancellationBeforeMutationDoesNotRetransform();
         cancellationDuringMutationRestoresHook();
         liveWorldStopAllowsAnotherPreparation();
         AgentPrepareConcurrencyRegression.run();
         LocationBindingRegression.run();
         LocationCallerRegression.run();
+        SchemaFailureCacheRegression.main(new String[0]);
         for (String test : new String[]{"before-registration", "bootstrap-wait", "bootstrap-in-flight",
                 "bulk-in-flight", "prepared", "restore-wait", "restore-in-flight", "late-in-flight",
                 "restore-joining-late", "parallel-exit"}) {
@@ -78,7 +85,7 @@ public final class AgentCancellationRegression {
     }
 
     private static void shutdownCase(String test) throws Exception {
-        require(CallRecorder.apiVersion() == 20, "wrong shutdown bridge ABI");
+        require(CallRecorder.apiVersion() == 26, "wrong shutdown bridge ABI");
         Fixture f = fixture(false);
         ACTIVE.set(f);
         f.loaded().set(new Class<?>[]{SyntheticMinecraftServer.class, ShutdownTarget.class});
@@ -297,6 +304,147 @@ public final class AgentCancellationRegression {
         work.shutdown();
     }
 
+    private static void budgetChangesOnRealGrants() throws Exception {
+        final long initial = 10_000_000L, increased = 300_000_000L, decreased = 5_000_000L;
+        AtomicLong configured = new AtomicLong(initial);
+        var work = new AgentWork(configured::get, (a, b, c, d) -> {}, null, () -> 64,
+                false, null, () -> new Class<?>[0], 1);
+        var stage = work.new Stage("restore", 8);
+        require(work.budgetNanos() == initial, "wrong initial live budget");
+        work.tickWithoutDebt();
+        stage.before(true, () -> false);
+        configured.set(increased);
+        require(work.budgetNanos() == initial, "an in-flight grant changed size");
+        stage.after(System.nanoTime() - initial * 2, 1, true);
+
+        var failure = new AtomicReference<Throwable>();
+        Thread blocked = worker(() -> stage.before(true, () -> false), failure);
+        try {
+            awaitWaiting(blocked);
+            work.tickWithoutDebt();
+            blocked.join(2_000);
+            require(!blocked.isAlive() && failure.get() == null && work.budgetNanos() == increased,
+                    "next boundary tick did not use the increased budget");
+            configured.set(decreased);
+            work.tick(0, Long.MAX_VALUE);
+            require(work.budgetNanos() == decreased, "ordinary tick did not use the decreased budget");
+        } finally {
+            work.shutdown();
+        }
+    }
+
+    private static void liveRestoreWaitsForTicks() throws Exception {
+        AgentWork work = work();
+        AgentWork withUnusedGrant = work();
+        withUnusedGrant.tickWithoutDebt();
+        var restore = work.new Stage("restore", 8);
+        var failure = new AtomicReference<Throwable>();
+        var released = new CountDownLatch(1);
+        Thread blocked = worker(() -> {
+            restore.before(true, () -> false);
+            released.countDown();
+        }, failure);
+        try {
+            awaitWaiting(blocked);
+            require(!released.await(2250, TimeUnit.MILLISECONDS),
+                    "restoration ran without a tick grant on a live stalled server");
+            var staleStage = withUnusedGrant.new Stage("restore", 1);
+            Thread stale = worker(() -> staleStage.before(true, () -> false), failure);
+            awaitWaiting(stale);
+            work.tickWithoutDebt();
+            withUnusedGrant.tickWithoutDebt();
+            blocked.join(2_000);
+            stale.join(2_000);
+            require(!blocked.isAlive() && !stale.isAlive() && failure.get() == null && released.getCount() == 0,
+                    "resuming server ticks did not release waiting restoration");
+        } finally {
+            work.shutdown();
+            withUnusedGrant.shutdown();
+        }
+    }
+
+    private static void cancelledStartupRollsBackWithoutTicks() throws Exception {
+        var fixture = fixture(false);
+        ACTIVE.set(fixture);
+        fixture.loaded().set(PrepareTargets.rampClasses());
+        var prepared = new PreparedAgent(true, false, 1L << 20);
+        var work = new AgentWork(1L, (stage, status, done, total) -> {}, null, () -> 8);
+        var rejected = new AtomicBoolean();
+        var stopping = new AtomicBoolean();
+        var installed = new CopyOnWriteArrayList<Class<?>>();
+        var restored = new CopyOnWriteArrayList<Class<?>>();
+        fixture.probe().set((types, restoring, transform) -> {
+            require(types.length <= 8, "startup exceeded configured class limit");
+            if (!restoring && types.length == 8 && rejected.compareAndSet(false, true))
+                throw new java.lang.instrument.UnmodifiableClassException("rejected startup fixture batch");
+            transform.run();
+            (restoring ? restored : installed).addAll(java.util.List.of(types));
+            if (!restoring && installed.size() >= 8) stopping.set(true);
+        });
+        var failure = new AtomicReference<Throwable>();
+        Thread install = worker(() -> prepared.installAtStartup(null, work, stopping::get), failure);
+        install.join(5_000);
+        require(!install.isAlive(), "startup cancellation waited for nonexistent ticks");
+        require(failure.get() instanceof CancellationException, "unexpected startup outcome: " + failure.get());
+        require(rejected.get() && installed.size() == 8, "startup did not split the rejected full batch");
+        require(restored.size() == installed.size() && restored.containsAll(installed)
+                && fixture.transformers().isEmpty(), "startup rollback left a transformed class");
+        System.out.println("Startup bisects rejected batches and rolls back a cancelled install without any tick grants");
+    }
+
+    private static void pauseDuringParallelInstallKeepsItsQueue() throws Exception {
+        var f = fixture(true);
+        var targets = java.util.List.of(PrepareTargets.rampClasses());
+        f.loaded().set(targets.toArray(Class<?>[]::new));
+        ACTIVE.set(f);
+        var installed = new CopyOnWriteArrayList<Class<?>>();
+        var restored = new CopyOnWriteArrayList<Class<?>>();
+        f.probe().set((types, restoring, transform) -> {
+            transform.run();
+            (restoring ? restored : installed).addAll(java.util.List.of(types));
+        });
+        var work = new AgentWork(500_000_000L, (a, b, c, d) -> {}, null, () -> 8, false, null,
+                () -> new Class<?>[0], 4);
+        var session = new AgentSession(true, false, 1_048_576);
+        var failure = new AtomicReference<Throwable>();
+        Thread install = worker(() -> AgentSession.install(session, null, work), failure);
+        try {
+            awaitWaiting(install);
+            work.tickWithoutDebt();
+            require(f.entered().await(2, TimeUnit.SECONDS), "no in-flight preparation to stop");
+            work.pause();
+            require(work.isPauseRequested() && !work.isPaused(), "pause acknowledged an in-flight call");
+            f.release().countDown();
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (!work.isPaused() && install.isAlive() && System.nanoTime() < until) Thread.sleep(1);
+            require(work.isPaused() && !f.transformers().isEmpty(), "pause rolled back preparation or did not drain");
+            int previous = f.retransforms().get();
+            for (int i = 0; i < 12; i++) work.tickWithoutDebt();
+            require(f.retransforms().get() == previous && restored.isEmpty(), "paused ticks ran native work");
+            work.resume();
+            install.join(40);
+            require(install.isAlive() && f.retransforms().get() == previous, "resuming banked a tick grant");
+            pumpGrantedTicks(install, work);
+            require(failure.get() == null && installed.size() == targets.size() && installed.containsAll(targets),
+                    "resuming preparation lost or repeated an input: " + failure.get());
+            pumpGrantedTicks(worker(() -> AgentSession.restore(session), failure), work);
+            require(failure.get() == null && restored.size() == targets.size() && restored.containsAll(targets),
+                    "resumed preparation lost physical rollback membership: " + failure.get());
+        } finally {
+            f.release().countDown();
+            work.shutdown();
+        }
+    }
+
+    private static void pumpGrantedTicks(Thread worker, AgentWork work) throws InterruptedException {
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (worker.isAlive() && System.nanoTime() < until) {
+            work.tickWithoutDebt();
+            worker.join(3);
+        }
+        require(!worker.isAlive(), "transition did not finish on live grants");
+    }
+
     private static void cancellationBeforeMutationDoesNotRetransform() throws Exception {
         Fixture f = fixture(false);
         ACTIVE.set(f);
@@ -333,7 +481,7 @@ public final class AgentCancellationRegression {
         f.release().countDown();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (install.isAlive() && System.nanoTime() < deadline) {
-            TickCompletion.completed(new SyntheticMinecraftServer(), session.generation);
+            tick(session, work);
             Thread.sleep(2);
         }
         install.join(5_000);

@@ -14,7 +14,7 @@ import java.util.function.BooleanSupplier;
 public final class AgentAccess {
     private static final String RECORDER = "net.anixty.ticksight.agent.CallRecorder";
     private static final String RESOURCE_DIR = "/META-INF/ticksight/";
-    private static final int API_VERSION = 20;
+    private static final int API_VERSION = 26;
     private static final int MAX_AGENT_BYTES = 2 * 1024 * 1024;
 
     public enum State {

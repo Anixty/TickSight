@@ -14,6 +14,9 @@ export function mergeThreshold(value: unknown) {
 }
 export const cellKey = (x: number, z: number) => `${x},${z}`;
 export const cellOrigin = (value: number, size: number) => Math.floor(value / size) * size;
+export function chunkTeleport(chunkX: number, chunkZ: number) {
+  return { x: chunkX * 16 + 8, y: '~' as const, z: chunkZ * 16 + 8 };
+}
 export const mapCell = (x: number, z: number, size: number): MapRect => ({
   minX: cellOrigin(x, size), minZ: cellOrigin(z, size),
   maxX: cellOrigin(x, size) + size, maxZ: cellOrigin(z, size) + size

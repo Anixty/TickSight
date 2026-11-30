@@ -21,6 +21,8 @@
   let view: 'tree' | 'flame' = 'tree';
 
   $: trace = data.profile.callTrace;
+  $: cutoffBudgetBytes = trace?.cutoff?.reason === 'memory' ? trace.cutoff.limit ?? trace.memoryLimitBytes : undefined;
+  $: cutoffBudgetMiB = cutoffBudgetBytes != null ? cutoffBudgetBytes / 1_048_576 : trace?.memoryLimitMiB;
   $: lastTick = Math.max(1, data.timelineTicks);
   $: requestedTick = $page.url.searchParams.get('tick');
   $: requestedObject = $page.url.searchParams.get('object');
@@ -215,7 +217,7 @@
         {#if trace.cutoff.reason === 'hard_tick_time'}
           Recording stopped by the {trace.hardLimitMs ?? 5000} ms watchdog on tick {trace.cutoff.tick}.
         {:else if trace.cutoff.reason === 'memory'}
-          Recording stopped at the {trace.memoryLimitMiB ?? 128} MiB recording/export budget on tick {trace.cutoff.tick}.
+          The Calls recorder reached its {cutoffBudgetMiB != null ? `${cutoffBudgetMiB} MiB ` : ''}memory budget on tick {trace.cutoff.tick}.
         {:else if trace.cutoff.reason === 'heap'}
           Recording stopped to preserve {trace.heapReserveMiB ?? 256} MiB of JVM heap headroom on tick {trace.cutoff.tick}.
         {:else if trace.cutoff.reason === 'report_size'}

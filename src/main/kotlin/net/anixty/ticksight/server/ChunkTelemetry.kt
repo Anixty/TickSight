@@ -186,8 +186,8 @@ data class TelemetryFrame(
 data class TelemetryCutoff(val tick: Int, val reason: String)
 
 /** Delta/dictionary encoder; never publishes a half-captured frame. No Minecraft references. */
-internal class TelemetryTimeline(val scope: TelemetryScope, private val maxBytes: Long, ticketDataRecorded: Boolean = true,
-    visibilityRecorded: Boolean = true, private val maxWireBytes: Long = maxBytes) {
+internal class TelemetryTimeline(val scope: TelemetryScope, private var maxBytes: Long, ticketDataRecorded: Boolean = true,
+    visibilityRecorded: Boolean = true, private var maxWireBytes: Long = maxBytes) {
     private val states = LinkedHashMap<TelemetryChunkState, Int>()
     private val sources = if (ticketDataRecorded) LinkedHashMap<TelemetryTicketSource, Int>() else null
     private val watchers = if (visibilityRecorded) LinkedHashMap<List<String>, Int>() else null
@@ -244,10 +244,12 @@ internal class TelemetryTimeline(val scope: TelemetryScope, private val maxBytes
         wire += wireBytes
     }
 
-    fun beginFrame(tick: Int) {
+    fun beginFrame(tick: Int, memoryLimit: Long = maxBytes, wireLimit: Long = maxWireBytes) {
         check(cutoff == null)
         require(tick > frameTick)
         frameTick = tick
+        maxBytes = memoryLimit
+        maxWireBytes = wireLimit
         frameMark = frameMark xor Int.MIN_VALUE
         observed = 0
         working = 0

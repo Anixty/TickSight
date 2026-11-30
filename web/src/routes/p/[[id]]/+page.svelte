@@ -8,7 +8,7 @@
     instanceTraceUrl, locationHandlerKey, locationHandlerLabel, mappedHandlerEntries, profileCommand, shortOperation,
     readMapPeriod, readMode, readTick, microseconds, tickOperation } from '$lib/profiling';
   import type { PageData } from './$types';
-  import { parseMapRects, inRects, isRectSelected, mapCell } from '$lib/heatmap';
+  import { chunkTeleport, parseMapRects, inRects, isRectSelected, mapCell } from '$lib/heatmap';
 
   export let data: PageData;
 
@@ -107,6 +107,9 @@
       {/if}
       {#each slice as entry}
         {@const { x, y, z } = entry.position}
+        {@const isChunk = entry.locationKind === 'chunk'}
+        {@const chunkX = Math.floor(x / 16)}
+        {@const chunkZ = Math.floor(z / 16)}
         <tr class="border-b border-b-neutral-600">
           <td class="pl-4">
             <span>{entry.title}</span>
@@ -123,18 +126,18 @@
           <td>{tickSource(sourceIndex, dim, entry, period, mode, tick, !!work)}</td>
           <td>
             <div class="inline-block">
-              {entry.locationKind === 'chunk' ? `Chunk ${Math.floor(x / 16)}, ${Math.floor(z / 16)}` : `(${x}, ${y}, ${z})`}
+              {isChunk ? `Chunk ${chunkX}, ${chunkZ}` : `(${x}, ${y}, ${z})`}
             </div>
 
-            {#if entry.locationKind !== 'chunk'}<button
+            <button
               type="button"
               class="text-blue-400"
-              on:click={(_) => {
-                copyTPCommand(dim, data.profile.locations ? entry.position : entry.entityId ?? entry.position);
-              }}
+              title={isChunk ? 'Copy teleport to chunk center at your current Y' : undefined}
+              on:click={() => copyTPCommand(dim, isChunk ? chunkTeleport(chunkX, chunkZ)
+                : data.profile.locations ? entry.position : entry.entityId ?? entry.position)}
             >
               Visit
-            </button>{/if}
+            </button>
             {#if !data.profile.locations && (!data.profile.callTrace || instanceCallTicks(data.profile.callTrace, entry))}
               <a
                 class="ml-3 text-blue-400"
@@ -143,7 +146,7 @@
                   : instanceTraceUrl(basePath, dim, entry, mode, tick)}
               >{data.profile.callTrace ? 'Calls' : 'Stack trace'}</a>
             {/if}
-            {#if entry.locationKind !== 'chunk'}<button
+            {#if !isChunk}<button
               type="button"
               class="ml-3 text-blue-400"
               on:click={() => copyCommand(profileCommand(dim, entry, data.profile.locations ? 'locations' : 'calls'))}

@@ -46,6 +46,7 @@ internal enum class RunOption(
     CALLS("calls", "calls", flag = true, group = Group.COLLECTION),
     LOCATIONS("locations", "locations", flag = true, group = Group.COLLECTION),
     FULL("full", "full", flag = true),
+    NO_NEW_HOOKS("no-new-hooks", "no-new-hooks", flag = true),
     NO_TICKETS("no-tickets", "no-tickets", flag = true, disables = setOf(RecordedLayer.TICKET_LEVELS, RecordedLayer.TICKET_SOURCES)),
     NO_RUNTIME("no-runtime", "no-runtime", flag = true, disables = setOf(RecordedLayer.RUNTIME)),
     NO_GENERATION("no-generation", "no-generation", flag = true, disables = setOf(RecordedLayer.GENERATION)),
@@ -85,6 +86,7 @@ internal enum class RunOption(
 
     fun canSuggest(seen: Set<RunOption>) =
         layer == null && this !in seen && seen.none(::conflictsWith) && (prerequisite?.let { it in seen } ?: true) &&
+            (this != NO_NEW_HOOKS || CALLS in seen || LOCATIONS in seen) && (this != SAMPLE || NO_NEW_HOOKS !in seen) &&
             (disables.isEmpty() || !seen.flatMap { it.disables }.containsAll(disables))
 
     fun missingPrerequisite() = when (this) {
@@ -287,6 +289,9 @@ internal class RunCommand {
             seen.add(option)
         }
         for (option in seen) if (option.prerequisite?.let { it !in seen } == true) return fail(ctx, option.missingPrerequisite())
+        val noNewHooks = RunOption.NO_NEW_HOOKS in seen
+        if (noNewHooks && RunOption.CALLS !in seen && RunOption.LOCATIONS !in seen)
+            return fail(ctx, "no_new_hooks_requires_mode")
         if (TickSight.PROFILER.isBusy) return fail(ctx, "profile_busy")
 
         val level = selectedLevel(options, ctx.source)
@@ -346,11 +351,13 @@ internal class RunCommand {
         }
         val requestedMode = if (locations) AgentModes.LOCATIONS else if (recordCalls) AgentModes.CALLS else null
         if (requestedMode != null && (settings.callTraceHardTickLimitMs < 1 ||
-                settings.callTraceMemoryLimitMiB < 1 || settings.callTraceHeapReserveMiB < 0))
+                settings.recordingMemoryLimitMiB < 1 || settings.callTraceHeapReserveMiB < 0))
             return fail(ctx, "call_trace_bad_budget")
         val profiler = TickSight.PROFILER
         if (requestedMode != null && !profiler.acceptsPreparedMode(requestedMode))
             return fail(ctx, "agent_mode_missing")
+        if (noNewHooks && requestedMode != null && !profiler.isReadyFor(requestedMode))
+            return fail(ctx, "no_new_hooks_not_ready", requestedMode.command, requestedMode.command)
         val owner = ProfileOwner.command(ctx.source)
         val server = ctx.source.server
         val layers = recordingLayers(seen)
@@ -358,24 +365,19 @@ internal class RunCommand {
         fun start(): AgentCommandResult {
             val calls = if (recordCalls) CallProfile(
                 if (target === ProfileTarget.AllObjects && area != null) area.label() else target.label(),
-                settings.callTraceTickLimitMs, repeats, settings.callTraceHardTickLimitMs,
-                settings.callTraceMemoryLimitMiB, settings.callTraceHeapReserveMiB
+                RunOption.FULL in seen, layers
             ) else null
             if (!profiler.runWithDuration(server, owner, durationValue, sample, peak, calls, area, target,
-                    layers = layers, locations = locations))
+                    layers = layers, locations = locations, noNewHooks = noNewHooks))
                 return AgentCommandResult(serverText("text.ticksight.profile_busy"), false)
-            val message = when {
-                calls != null -> "call_trace_started"
-                locations -> "locations_started"
-                peak -> "profile_peak_started"
-                else -> "profile_started"
-            }
+            if (requestedMode != null)
+                return AgentCommandResult(serverText("text.ticksight.agent_recording_queued", requestedMode.label()))
+            val message = if (peak) "profile_peak_started" else "profile_started"
             val key = "text.ticksight." + message + if (durationValue.inTicks) "_ticks" else ""
-            return AgentCommandResult(if (calls != null) serverText(key, calls.targetLabel, amount, calls.limitMs)
-                else serverText(key, amount))
+            return AgentCommandResult(serverText(key, amount))
         }
 
-        val result = if (requestedMode == null) start() else profiler.withAgent(server, owner, requestedMode, ::start)
+        val result = if (requestedMode == null || noNewHooks) start() else profiler.withAgent(server, owner, requestedMode, ::start)
         if (!result.success) return fail(ctx, result.message)
         ctx.source.sendSuccess({ result.message }, false)
         return 1

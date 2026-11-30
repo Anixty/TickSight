@@ -107,15 +107,20 @@ final class AgentPrepareConcurrencyRegression {
 
         TestRun(int threads, IntSupplier classCap, int blocked, boolean rejectWide, boolean transformBeforeRelease,
                 Class<?>[] targets) {
+            this(threads == 1 ? null : () -> threads, classCap, blocked, rejectWide, transformBeforeRelease, targets);
+        }
+
+        TestRun(IntSupplier threads, IntSupplier classCap, int blocked, boolean rejectWide, boolean transformBeforeRelease,
+                Class<?>[] targets) {
             this.classCap = classCap.getAsInt();
             probe = new Probe(blocked, rejectWide, transformBeforeRelease);
             fixture.loaded().set(targets);
             fixture.probe().set(probe);
             AgentCancellationRegression.ACTIVE.set(fixture);
             AgentWork.Listener progress = (stage, status, processed, total) -> { };
-            work = threads == 1
+            work = threads == null
                     ? new AgentWork(BUDGET, progress, null, classCap)
-                    : new AgentWork(BUDGET, progress, null, classCap, false, null, () -> new Class<?>[0], threads);
+                    : new AgentWork(() -> BUDGET, progress, null, classCap, false, null, () -> new Class<?>[0], threads);
             install = worker(() -> AgentSession.install(session, null, work), failure);
         }
 
@@ -145,7 +150,11 @@ final class AgentPrepareConcurrencyRegression {
         }
 
         boolean waitingForGrant() {
-            for (StackTraceElement frame : install.getStackTrace()) {
+            return waitingForGrant(install);
+        }
+
+        boolean waitingForGrant(Thread transition) {
+            for (StackTraceElement frame : transition.getStackTrace()) {
                 if (frame.getClassName().equals(AgentWork.class.getName())
                         && frame.getMethodName().equals("waitForTick")) return true;
             }
@@ -180,6 +189,7 @@ final class AgentPrepareConcurrencyRegression {
 
     static void run() throws InterruptedException {
         serialDefault();
+        liveWorkerLimit();
         combinedReservationUsesOneQuota();
         staleAndInsufficientGrantsStayGated();
         expensiveSerialCallStillAllowsProbe();
@@ -576,6 +586,35 @@ final class AgentPrepareConcurrencyRegression {
         }
     }
 
+    private static void liveWorkerLimit() throws InterruptedException {
+        var threads = new AtomicInteger(1);
+        var targets = PrepareTargets.rampClasses();
+        TestRun run = new TestRun(threads::get, () -> 8, 5, false, false, targets);
+        try {
+            run.awaitTickGate();
+            run.work.tickWithoutDebt();
+            await(() -> run.probe.entered.size() == 1, "initial serial call missing");
+            require(!run.probe.entered.get(0).parallel(), "worker limit one admitted parallel work");
+            threads.set(4);
+            run.revokeGrant();
+            run.probe.unblockAll();
+            run.awaitTickGate();
+            run.work.tickWithoutDebt();
+            await(() -> run.probe.entered.size() == 5, "live increase did not admit four lanes on the same queue");
+            require(run.probe.maximumCalls == 4, "live increase did not overlap four calls");
+            threads.set(1);
+            run.revokeGrant();
+            run.finishInstall();
+            require(run.failure.get() == null && run.probe.entered.size() > 5, "live decrease lost the rest of the queue");
+            require(run.probe.entered.stream().skip(5).noneMatch(Call::parallel), "a new wave exceeded the reduced worker limit");
+            require(equalIdentities(List.of(targets), run.probe.applied), "live worker limit lost or repeated classes");
+            run.restore();
+        } finally {
+            run.probe.unblockAll();
+        }
+        System.out.println("Live worker limit switches 1/4/1 in one preparation without losing classes");
+    }
+
     private static void serialDefault() throws InterruptedException {
         TestRun run = new TestRun(false, 0, false);
         run.finishInstall();
@@ -658,8 +697,14 @@ final class AgentPrepareConcurrencyRegression {
         });
         run.work.transition(true);
         Thread refresh = worker(() -> run.session.refreshDefinitions(() -> false), run.failure);
+        // All four native entries must consume this same tick's reservation.
+        // Advancing synthetic ticks while a lane is at the barrier would revoke its peers.
+        await(() -> run.waitingForGrant(refresh), "late refresh did not reach the tick gate");
+        run.work.tickWithoutDebt();
+        require(fourLanes.await(2, TimeUnit.SECONDS), "late refresh did not admit four lanes on its first grant");
         run.driveUntilDone(refresh);
-        require(run.failure.get() == null && !run.session.hasPendingDefinitions(), "late queue retained settled stamps");
+        if (run.failure.get() != null) throw new AssertionError("late refresh worker failed", run.failure.get());
+        require(!run.session.hasPendingDefinitions(), "late queue retained settled stamps");
         Call rejected = run.probe.rejected;
         require(rejected != null && rejected.classes().size() == 4, "late fixture did not reject a four-class lane");
         require(run.probe.entered.stream().anyMatch(call -> call.number() > rejected.number()
@@ -675,7 +720,9 @@ final class AgentPrepareConcurrencyRegression {
         TestRun run = new TestRun(true, 2, false, true);
         try {
             run.initialOverlap();
-            await(() -> run.fixture.changedCallbacks().get() >= 2, "in-flight callbacks did not emit class bytes");
+            int inFlightInputs = run.probe.entered.stream().mapToInt(call -> call.classes().size()).sum();
+            await(() -> run.fixture.changedCallbacks().get() == inFlightInputs,
+                    "in-flight callbacks did not emit class bytes for every input");
             run.session.cancelInstall();
             run.finishInstall();
             require(run.failure.get() instanceof CancellationException, "live cancel failed: " + run.failure.get());

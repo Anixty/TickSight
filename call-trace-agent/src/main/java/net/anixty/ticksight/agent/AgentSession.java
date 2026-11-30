@@ -75,6 +75,7 @@ public final class AgentSession {
     private final java.util.LinkedHashMap<Definition, LateDefinition> definitions = new java.util.LinkedHashMap<>();
     private Thread lateLoader;
     private boolean recordingWindow;
+    private volatile boolean existingHooksOnly;
     private long capture;
     private long captureStarted;
     private long definitionRevision;
@@ -116,7 +117,7 @@ public final class AgentSession {
 
         ParallelInstall(Class<?>[] types) { this.types = types; }
     }
-    private record LateDefinition(long observed, long capture) {}
+    private record LateDefinition(long observed, long capture, boolean receiver) {}
     private record ReadyDefinition(Class<?> type, Definition key, LateDefinition stamp) {}
     private record QueueProgress(BooleanSupplier stopped, java.util.function.Consumer<List<Class<?>>> settled) {
         void check() {
@@ -191,6 +192,13 @@ public final class AgentSession {
 
     static void install(AgentSession session, Class<?> anchor, AgentWork work) {
         synchronized (TRANSITIONS) { installSession(session, anchor, work); }
+    }
+
+    static void installAtStartup(AgentSession session, Class<?> anchor, AgentWork work, BooleanSupplier stopping) {
+        synchronized (TRANSITIONS) {
+            if (current != null) throw new IllegalStateException("Another TickSight agent recording is active");
+            work.runAtStartup(stopping, () -> installSession(session, anchor, work));
+        }
     }
 
     private static void installSession(AgentSession session, Class<?> anchor, AgentWork work) {
@@ -308,6 +316,8 @@ public final class AgentSession {
                 System.err.println("[TickSight] locations prepare enumerated=" + loaded.length
                         + " preexcluded=" + (loaded.length - classes.size() - retries.size() - unmodifiable)
                         + " schema_excluded=" + schemaExcluded + " receiver_deferred=" + deferred + " unknown=" + unknown
+                        + " schema_hint_hits=" + session.transformer.schemaHintHits()
+                        + " schema_hints_learned=" + session.transformer.schemaHintsLearned()
                         + " queued_to_jvm=" + (classes.size() + retries.size()) + " retry_group=" + retries.size()
                         + " disk_retry_group=" + diskRetries + " direct_receiver_candidates=" + directCandidates + " unmodifiable=" + unmodifiable
                         + " selection_ms=" + (System.nanoTime() - selectionStart) / 1_000_000);
@@ -327,11 +337,9 @@ public final class AgentSession {
                 if (!batch.isEmpty()) session.apply(batch);
                 session.retryIndividually(retries, null, session.preparation);
             } else {
-                if (work.prepareThreads() > 1) {
-                    Set<Class<?>> unique = Collections.newSetFromMap(new IdentityHashMap<>());
-                    classes.removeIf(type -> !unique.add(type));
-                    retries.removeIf(type -> !unique.add(type));
-                }
+                Set<Class<?>> unique = Collections.newSetFromMap(new IdentityHashMap<>());
+                classes.removeIf(type -> !unique.add(type));
+                retries.removeIf(type -> !unique.add(type));
                 int total = classes.size() + retries.size();
                 stage = onlyLocations ? work.locationsInstallStage(total, null) : work.new Stage("install", total);
                 try {
@@ -420,11 +428,13 @@ public final class AgentSession {
     void cancelInstall() {
         cancelled = true;
         AgentWork schedule = work;
-        if (schedule != null) schedule.wake();
+        if (schedule != null) schedule.resume();
     }
 
     private void checkCancelled() {
         checkJvmRunning();
+        if (work != null) work.checkStartupCancellation();
+        if (work != null && work.isPauseRequested()) work.pauseCheckpoint(false, preparation.stopped());
         if (cancelled) throw new CancellationException("TickSight session cancelled while installing");
     }
 
@@ -493,19 +503,20 @@ public final class AgentSession {
     }
 
     private void prepareHealthyQueue(List<Class<?>> classes, AgentWork.Stage stage, QueueProgress progress) {
-        if (stage == null || work.prepareThreads() == 1 || classes.size() <= 1) {
+        if (stage == null || classes.size() <= 1) {
             process(classes, stage, false, true, progress);
             return;
         }
-        int threads = Math.min(work.prepareThreads(), classes.size());
+        int maxThreads = Math.min(AgentWork.MAX_PREPARE_THREADS, classes.size());
+        int threads = Math.min(work.prepareThreads(), maxThreads);
         var sequence = new AtomicInteger();
-        var workers = new ThreadPoolExecutor(threads, threads, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(), action -> {
+        var workers = new ThreadPoolExecutor(threads, maxThreads, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(), action -> {
             Thread thread = new Thread(action, "TickSight prepare batch " + sequence.incrementAndGet());
             thread.setDaemon(true);
             return thread;
         });
         try {
-            workers.prestartAllCoreThreads();
+            if (threads > 1) workers.prestartAllCoreThreads();
             var methodWorkers = new MethodWorkers(workers);
             stage.methodWorkers = methodWorkers;
             var pendingClasses = new ArrayDeque<>(classes);
@@ -514,6 +525,10 @@ public final class AgentSession {
                 AgentWork.InstallStep step = methodWorkers.idle() ? stage.beforeParallel(progress.stopped(), remaining)
                         : new AgentWork.InstallStep(stage.before(false, progress.stopped(), remaining), null);
                 AgentWork.ParallelGrant grant = step.grant();
+                // The count may change while waiting for a tick. Lanes recheck their grant before entering the JVM.
+                int wanted = Math.min(work.prepareThreads(), maxThreads);
+                if (grant != null) wanted = Math.max(wanted, grant.batches());
+                if (workers.getCorePoolSize() != wanted) workers.setCorePoolSize(wanted);
                 int width = grant == null ? stage.slice(remaining) : grant.classes();
                 var slice = new ArrayList<Class<?>>(width);
                 for (int i = 0; i < width; i++) slice.add(pendingClasses.removeFirst());
@@ -754,16 +769,16 @@ public final class AgentSession {
 
     enum Promotion { READY, PARTIAL, BUDGET, STOPPED, FAILED }
 
-    Promotion promoteReceiver(Class<?> runtimeType, long spentNanos, long deadline, BooleanSupplier active) {
-        if (instrumentCalls || preparedHierarchies.contains(runtimeType)) return Promotion.READY;
+    Promotion promoteReceiver(Class<?> runtimeType, long spentNanos, long deadline, BooleanSupplier active, boolean allowNewHooks) {
+        if (instrumentCalls && allowNewHooks || preparedHierarchies.contains(runtimeType)) return Promotion.READY;
         synchronized (promotionLock) {
-            Promotion result = installReceiver(runtimeType, spentNanos, deadline, active);
+            Promotion result = installReceiver(runtimeType, spentNanos, deadline, active, allowNewHooks);
             if (result == Promotion.READY) preparedHierarchies.add(runtimeType);
             return result;
         }
     }
 
-    private Promotion installReceiver(Class<?> runtimeType, long spentNanos, long deadline, BooleanSupplier active) {
+    private Promotion installReceiver(Class<?> runtimeType, long spentNanos, long deadline, BooleanSupplier active, boolean allowNewHooks) {
         if (promoting || !accepting() || phase != Phase.RECORD) return Promotion.FAILED;
         var owners = new java.util.LinkedHashSet<Class<?>>();
         addReceiverOwners(runtimeType, owners);
@@ -771,6 +786,17 @@ public final class AgentSession {
         Promotion coverage = Promotion.READY;
         for (Class<?> owner : owners) {
             if (!transformer.receiverInScope(owner) || receiverReady.contains(owner) || transformer.knownEmpty(owner)) continue;
+            if (!allowNewHooks) {
+                if (instrumentCalls) {
+                    synchronized (this) { if (changed.contains(owner)) continue; }
+                }
+                if (!owner.isHidden() && instrumentation.isModifiableClass(owner)) {
+                    var key = new Definition(owner.getClassLoader(), owner.getName());
+                    synchronized (this) { queueDefinition(key, true); }
+                }
+                coverage = Promotion.PARTIAL;
+                continue;
+            }
             // This path can run inside the recorder. Never execute a foreign loader here.
             if (transformer.inaccessible(owner) || !transformer.linkage.known(owner.getModule())) {
                 transformer.skipLinkage(owner);
@@ -811,17 +837,38 @@ public final class AgentSession {
     }
 
     synchronized void observeDefinition(ClassLoader loader, String name) {
+        queueDefinition(new Definition(loader, name.replace('/', '.')), false);
+    }
+
+    boolean deferUnhookedRedefinition(Class<?> type) {
+        if (!existingHooksOnly) return false;
+        synchronized (this) {
+            if (!existingHooksOnly || changed.contains(type)) return false;
+            installed.remove(type);
+            receiverReady.remove(type);
+            transformer.forgetPublishedSchema(type);
+            queueDefinition(new Definition(type.getClassLoader(), type.getName()), false);
+            return true;
+        }
+    }
+
+    // A deferred receiver role becomes active only in a later refresh.
+    private void queueDefinition(Definition key, boolean receiver) {
         if (!accepting()) return;
-        var key = new Definition(loader, name.replace('/', '.'));
-        if (definitions.containsKey(key)) return;
+        var prior = definitions.get(key);
+        if (prior != null) {
+            if (receiver && !prior.receiver()) definitions.put(key, new LateDefinition(prior.observed(), prior.capture(), true));
+            return;
+        }
         if (definitions.size() >= LATE_QUEUE_LIMIT) {
             if (recordingWindow && lateOverflow < Integer.MAX_VALUE) lateOverflow++;
             if (pendingOverflow < Integer.MAX_VALUE) pendingOverflow++;
             var oldest = definitions.values().iterator();
-            if (!instrumentCalls || System.nanoTime() - oldest.next().observed() < LATE_DEFINITION_TIMEOUT) return;
+            if (!instrumentCalls || recordingWindow && lateDeferred
+                    || System.nanoTime() - oldest.next().observed() < LATE_DEFINITION_TIMEOUT) return;
             oldest.remove();
         }
-        definitions.put(key, new LateDefinition(System.nanoTime(), recordingWindow ? capture : 0));
+        definitions.put(key, new LateDefinition(System.nanoTime(), recordingWindow ? capture : 0, receiver));
         definitionRevision++;
         if (recordingWindow) lateObserved++;
         notifyAll();
@@ -832,6 +879,10 @@ public final class AgentSession {
     }
 
     synchronized void recordingWindow(boolean active, boolean processLate) {
+        recordingWindow(active, processLate, false);
+    }
+
+    synchronized void recordingWindow(boolean active, boolean processLate, boolean existingOnly) {
         if (active) checkJvmRunning();
         if (recordingWindow && !active && !lateDeferred && !definitions.isEmpty()) {
             long now = System.nanoTime();
@@ -841,6 +892,7 @@ public final class AgentSession {
                     + " late definitions still unpublished or unprocessed after 5 seconds");
         }
         recordingWindow = active;
+        existingHooksOnly = active && existingOnly;
         if (active) {
             capture++;
             captureStarted = System.nanoTime();
@@ -859,18 +911,20 @@ public final class AgentSession {
 
     synchronized boolean hasPendingDefinitions() { return !definitions.isEmpty(); }
 
-    static void refreshLocations(AgentSession session, BooleanSupplier cancelled) {
-        synchronized (TRANSITIONS) { refreshSessionLocations(session, cancelled); }
+    static void refreshPending(AgentSession session, BooleanSupplier cancelled) {
+        synchronized (TRANSITIONS) { refreshPreparedSession(session, cancelled); }
     }
 
-    private static void refreshSessionLocations(AgentSession session, BooleanSupplier cancelled) {
+    private static void refreshPreparedSession(AgentSession session, BooleanSupplier cancelled) {
         checkJvmRunning();
-        if (current != session || session.phase != Phase.RECORD || !session.instrumentLocations)
-            throw new IllegalStateException("Locations are not prepared");
+        synchronized (session) {
+            if (current != session || session.phase != Phase.RECORD || session.recordingWindow)
+                throw new IllegalStateException("Refresh requires an idle prepared session");
+        }
         if (!session.hasPendingDefinitions()) return;
         if (session.work != null) session.work.transition(true);
         try {
-            session.refreshDefinitions(cancelled);
+            session.refreshDefinitions(cancelled, null, LATE_QUEUE_LIMIT);
         } finally {
             session.transformer.flushCache();
             if (session.work != null) session.work.transition(false);
@@ -882,7 +936,11 @@ public final class AgentSession {
     }
 
     private void refreshDefinitions(BooleanSupplier cancelled, AgentWork.Stage mainQueue) {
-        List<ReadyDefinition> ready = takeReadyDefinitions(LOCATION_REFRESH_LIMIT, cancelled);
+        refreshDefinitions(cancelled, mainQueue, LOCATION_REFRESH_LIMIT);
+    }
+
+    private void refreshDefinitions(BooleanSupplier cancelled, AgentWork.Stage mainQueue, int limit) {
+        List<ReadyDefinition> ready = takeReadyDefinitions(limit, cancelled);
         if (ready.isEmpty()) return;
         // This single concrete-class snapshot is bounded. Definitions arriving
         // later are left for another explicit capture, never scanned continuously.
@@ -913,6 +971,7 @@ public final class AgentSession {
             if (stamp == null) continue;
             var key = new Definition(loader, name);
             published.add(new ReadyDefinition(type, key, stamp));
+            if (stamp.receiver()) additionalOwners.add(type);
             for (Class<?> contract : contracts) {
                 if (!contract.isAssignableFrom(type)) continue;
                 addReceiverOwners(type, additionalOwners);
@@ -927,7 +986,7 @@ public final class AgentSession {
                 if (receiverReady.contains(owner) || !transformer.eligible(owner)) continue;
                 var key = new Definition(owner.getClassLoader(), owner.getName());
                 if (definitions.containsKey(key)) continue;
-                var stamp = new LateDefinition(0, 0);
+                var stamp = new LateDefinition(0, 0, true);
                 definitions.put(key, stamp);
                 published.add(new ReadyDefinition(owner, key, stamp));
             }
@@ -1099,13 +1158,23 @@ public final class AgentSession {
     }
 
     private static void restoreRunningSession(AgentSession session) {
-        synchronized (TRANSITIONS) { restoreSession(session); }
+        synchronized (TRANSITIONS) {
+            if (session == null || current != session) return;
+            try {
+                restoreSession(session);
+            } finally {
+                if (session.work != null) session.work.transition(false);
+            }
+        }
     }
 
     private static void restoreSession(AgentSession session) {
         if (jvmShuttingDown || session == null || current != session) return;
         session.phase = Phase.RESTORE;
-        if (session.work != null) session.work.transition(true);
+        if (session.work != null) {
+            session.work.transition(true);
+            session.work.pauseCheckpoint(true, session.preparation.stopped());
+        }
         synchronized (session) {
             session.accepting = false;
             session.definitions.clear();

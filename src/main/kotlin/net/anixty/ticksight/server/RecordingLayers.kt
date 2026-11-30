@@ -19,6 +19,12 @@ data class RecordingLayers(
 ) {
     internal val chunks: Boolean get() = runtime || generation || ticketLevels || ticketSources || visibility
     internal val any: Boolean get() = chunks || players
+    internal fun chunkBudgetBytes(total: Long, locations: Boolean, calls: Boolean) = when {
+        !any -> 0L
+        locations -> total / 4
+        calls -> minOf(total / 4, MAX_PROFILE_BYTES / 4)
+        else -> minOf(total, MAX_PROFILE_BYTES / 4)
+    }
     internal inline fun <T> read(enabled: Boolean, provider: () -> T): T? = if (enabled) provider() else null
 
     companion object {

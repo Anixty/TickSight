@@ -73,6 +73,9 @@ final class CallTraceTransformer implements ClassFileTransformer {
     };
     private final AtomicInteger skipped = new AtomicInteger();
     private final AtomicInteger schemaRejections = new AtomicInteger();
+    private final AtomicInteger schemaHintHits = new AtomicInteger();
+    private final AtomicInteger schemaHintsLearned = new AtomicInteger();
+    private RetryHints schemaFailures;
     private final Set<String> hooks = new ConcurrentSkipListSet<>();
     private ClassLoader gameLoader;
     private ModuleLayer gameLayer;
@@ -93,6 +96,7 @@ final class CallTraceTransformer implements ClassFileTransformer {
 
     void readIndexes(java.nio.file.Path directory) {
         if (directory == null) return;
+        if (dedicatedServer) schemaFailures = RetryHints.schemaFailures(directory);
         index = LocationsCache.Index.read(directory.resolve("ticksight-locations.index"));
         var destination = directory.resolve("ticksight-locations.cache");
         checkpoint = new LocationsCache.Checkpoint(destination);
@@ -101,6 +105,7 @@ final class CallTraceTransformer implements ClassFileTransformer {
 
     void flushCache() {
         if (checkpoint != null) checkpoint.flush();
+        if (schemaFailures != null) schemaFailures.save();
     }
 
     void dedicatedServer() { dedicatedServer = true; }
@@ -109,6 +114,8 @@ final class CallTraceTransformer implements ClassFileTransformer {
     boolean essential(Class<?> type) { return session.instrumentLocations && type.getName().replace('.', '/').equals(SERVER); }
     List<String> hooks() { return List.copyOf(hooks); }
     int skippedClasses() { return skipped.get(); }
+    int schemaHintHits() { return schemaHintHits.get(); }
+    int schemaHintsLearned() { return schemaHintsLearned.get(); }
 
     void skippedClass(String name, Throwable error) {
         int count = skipped.incrementAndGet();
@@ -290,6 +297,10 @@ final class CallTraceTransformer implements ClassFileTransformer {
     private Match inspectSchema(Class<?> type) {
         String owner = type.getName().replace('.', '/');
         if (hasInstructionRules(owner)) return Match.UNKNOWN;
+        if (schemaFailures != null && schemaFailures.contains(type)) {
+            schemaHintHits.incrementAndGet();
+            return Match.UNKNOWN;
+        }
         try {
             boolean receiver = false;
             for (var method : type.getDeclaredMethods()) {
@@ -302,14 +313,15 @@ final class CallTraceTransformer implements ClassFileTransformer {
             }
             return receiver ? Match.RECEIVER_ONLY : Match.EMPTY;
         } catch (RuntimeException | LinkageError unavailable) {
-            return Match.UNKNOWN;
+            // The JVM bytecode fallback can still instrument the server methods in this owner.
         } catch (Error error) {
             AgentSession.propagateUnlessClassLoadRejection(error);
             if (schemaRejections.incrementAndGet() <= 5)
                 System.err.println("[TickSight] Published method signatures unavailable for " + type.getName()
                         + "; checking JVM bytecode: " + error);
-            return Match.UNKNOWN;
         }
+        if (schemaFailures != null && schemaFailures.rejected(type)) schemaHintsLearned.incrementAndGet();
+        return Match.UNKNOWN;
     }
 
     Match publishedLocations(Class<?> type) {
@@ -324,6 +336,8 @@ final class CallTraceTransformer implements ClassFileTransformer {
 
     // First bind runs on the server thread. Never resolve a new class's method signatures here.
     boolean knownEmpty(Class<?> type) { return PUBLISHED_LOCATIONS.get(type).match == Match.EMPTY; }
+
+    void forgetPublishedSchema(Class<?> type) { PUBLISHED_LOCATIONS.remove(type); }
 
     private static Match scanLocations(ClassReader reader, boolean locationLoader, boolean dedicatedServer, boolean receiver) {
         String owner = reader.getClassName();
@@ -375,13 +389,20 @@ final class CallTraceTransformer implements ClassFileTransformer {
     @Override
     public byte[] transform(Module module, ClassLoader loader, String name, Class<?> redefining,
                             ProtectionDomain domain, byte[] bytes) {
-        if (!session.accepting() || !eligible(module, loader, name)) return null;
+        if (!session.accepting() || loader == null || loader == ClassLoader.getPlatformClassLoader()) return null;
+        if (name == null) {
+            // ClassLoader.defineClass accepts an omitted name. The VM may still reject these bytes.
+            try { name = new ClassReader(bytes).getClassName(); }
+            catch (RuntimeException invalid) { return null; }
+        }
+        if (!eligible(module, loader, name)) return null;
         // Verification can reject a first definition after this callback. Wait
         // for the actual Class identity before returning any changed bytecode.
         if (redefining == null) {
             session.observeDefinition(loader, name);
             return null;
         }
+        if (session.deferUnhookedRedefinition(redefining)) return null;
         boolean onlyLocations = session.instrumentLocations && !session.instrumentCalls;
         if (onlyLocations && LocationsCache.matchesEmpty(redefining, name, bytes, index, persisted)) {
             session.checked(redefining, true);
