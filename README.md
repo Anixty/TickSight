@@ -285,11 +285,11 @@ for `TickSight startup preparation READY`. Startup uses batches up to
 `agentMaxClassesPerBatch` without waiting for game ticks. Classes loaded later
 follow the normal handling for an already prepared agent.
 
-If startup preparation fails, the dedicated server leaves the game port closed
-and logs the cause. Correct the agent setup or set `agentPrepareOnStart` to
-`off` before starting it again. Once the server is running, manual preparation
-and restoration use the shared tick budget. To stop the recurring prepared-agent
-reminder, run `/ticksight set agentReminderIntervalSeconds 0`.
+If Java cannot load the agent, TickSight logs an error, skips preparation, and
+lets the server start. If the agent loads but installing the hooks fails,
+startup stops and the log gives the cause. Once the server is running, manual
+preparation and restoration use the shared tick budget. To stop the recurring
+prepared-agent reminder, run `/ticksight set agentReminderIntervalSeconds 0`.
 
 Use `/ticksight configure` to see these settings or `/ticksight set <field> <value>`
 to change one.

@@ -355,7 +355,11 @@ class Profiler {
             check(ServerSettings.recordingMemoryLimitMiB > 0) { "recordingMemoryLimitMiB must be positive" }
             TickSight.LOGGER.info("TickSight startup preparation started: {}", modes.command)
             val attached = AgentAccess.attach { jvmStopping || !server.isRunning }
-            check(attached == AgentAccess.State.READY) { attachError(attached).message.string }
+            if (attached != AgentAccess.State.READY) {
+                TickSight.LOGGER.error("Skipping TickSight startup preparation for {}. {}",
+                    modes.command, attachError(attached).message.string)
+                return
+            }
             integratedCleanup?.join()
             installStartupAgent(server, modes)
             TickSight.LOGGER.info("TickSight startup preparation READY: {} ({} ms)", modes.command,
