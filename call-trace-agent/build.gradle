@@ -19,12 +19,72 @@ dependencies {
     implementation 'org.ow2.asm:asm-tree:9.10.1'
 }
 
+sourceSets {
+    regressionTest {
+        java.srcDir 'src/test/java'
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath
+    }
+}
+tasks.register('agentCancellationRegression', JavaExec) {
+    dependsOn tasks.named('regressionTestClasses')
+    classpath = sourceSets.regressionTest.runtimeClasspath
+    mainClass = 'net.anixty.ticksight.agent.AgentCancellationRegression'
+}
+
+tasks.named('check') { dependsOn 'agentCancellationRegression' }
+
+// The JDK-only regression suite has a main entry point. Keep normal JUnit discovery
+// available for additional tests in the same source tree.
+tasks.named('test') { failOnNoDiscoveredTests = false }
+
 jar { archiveClassifier = 'dev' }
 shadowJar {
     archiveClassifier = ''
     relocate 'org.objectweb.asm', 'net.anixty.ticksight.agent.asm'
-    manifest { attributes 'Premain-Class': 'net.anixty.ticksight.agent.CallTraceAgent' }
+    manifest {
+        attributes 'Main-Class': 'net.anixty.ticksight.agent.LocationsIndex',
+            'Premain-Class': 'net.anixty.ticksight.agent.CallTraceAgent',
+            'Agent-Class': 'net.anixty.ticksight.agent.CallTraceAgent',
+            'Can-Retransform-Classes': 'true',
+            'Implementation-Version': project.version
+    }
     from(rootProject.file('LICENSE'))
+}
+
+def verifierAgent = tasks.register('verifierAgent', Jar) {
+    dependsOn 'regressionTestClasses'
+    archiveClassifier = 'verification'
+    destinationDirectory = layout.buildDirectory.dir('verification')
+    from(sourceSets.regressionTest.output) { include 'net/anixty/ticksight/verify/AgentBytecodeRegression*.class' }
+    manifest { attributes 'Premain-Class': 'net.anixty.ticksight.verify.AgentBytecodeRegression',
+            'Can-Retransform-Classes': 'true' }
+}
+['calls', 'locations', 'all'].each { mode ->
+    def proof = tasks.register("verifyInstrumentation${mode.capitalize()}", JavaExec) {
+        dependsOn verifierAgent, 'shadowJar'
+        classpath = sourceSets.regressionTest.runtimeClasspath - sourceSets.main.output
+        mainClass = 'net.anixty.ticksight.verify.AgentBytecodeRegression'
+        args mode
+        maxHeapSize = '128m'
+        doFirst {
+            jvmArgs '-Xverify:all', "-javaagent:${tasks.shadowJar.archiveFile.get().asFile}",
+                    "-javaagent:${verifierAgent.get().archiveFile.get().asFile}"
+        }
+    }
+    tasks.named('check') { dependsOn proof }
+}
+
+['locations', 'all'].each { mode ->
+    def proof = tasks.register("verifyListenerRelay${mode.capitalize()}", JavaExec) {
+        dependsOn 'regressionTestClasses', 'shadowJar'
+        classpath = sourceSets.regressionTest.runtimeClasspath - sourceSets.main.output
+        mainClass = 'net.anixty.ticksight.verify.ListenerRelayRegression'
+        args mode
+        maxHeapSize = '128m'
+        doFirst { jvmArgs '-Xverify:all', "-javaagent:${tasks.shadowJar.archiveFile.get().asFile}" }
+    }
+    tasks.named('check') { dependsOn proof }
 }
 
 tasks.register('collectJar', Copy) {

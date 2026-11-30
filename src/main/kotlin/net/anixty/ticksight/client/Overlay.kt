@@ -1,14 +1,17 @@
 package net.anixty.ticksight.client
 
 import net.anixty.ticksight.util.locationId
+import net.anixty.ticksight.util.packedChunk
 
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.Font
 import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.core.BlockPos
+import net.minecraft.network.chat.Component
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.phys.Vec3
-import net.anixty.ticksight.TickSight
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap
+import kotlin.math.floor
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -68,13 +71,12 @@ object Overlay {
                 get() = Minecraft.getInstance().level?.getEntity(entityId)
         }
 
-        data class BlockEntry(val pos: BlockPos, val rate: Double) : Entry(Color.fromNanos(rate))
+        data class BlockEntry(val pos: BlockPos, val rate: Double, val text: String) : Entry(Color.fromNanos(rate))
     }
 
     var enabled = true
     var entities: List<Entry.EntityEntry> = ArrayList()
-    var blocks: List<Entry.BlockEntry> = ArrayList()
-    var blockMap = mapOf<ChunkPos, List<Entry.BlockEntry>>()
+    private val blockMap = Long2ObjectOpenHashMap<MutableList<Entry.BlockEntry>>()
     lateinit var loc: Vec3
 
 //? if <26.1 {
@@ -180,41 +182,68 @@ ShaderStateShard { GameRenderer.getPositionColorShader() }
 
 //?}
     fun load(lvl: ClientLevel? = null) {
+        if (!enabled) return
         val data = TickSightClient.results ?: return
         val level = lvl ?: Minecraft.getInstance().level ?: return
         val levelLocation = level.dimension().locationId()
         val ticks = data.ticks
         val norm = ClientSettings.normalized
-        entities =
-            data.entities[levelLocation]
-                ?.map {
-                    Entry.EntityEntry(
-                        it.entityId!!,
-                        if (data.peakMode) it.peak.toDouble()
-                        else it.rate * (if (norm && ticks > 0) it.ticks.toDouble() / ticks else 1.0)
-                    )
+        fun rate(entry: net.anixty.ticksight.server.ProfilingData.Entry) =
+            if (data.peakMode) entry.peak.toDouble()
+            else entry.rate * (if (norm && ticks > 0) entry.ticks.toDouble() / ticks else 1.0)
+        val minRate = ClientSettings.minRate
+        entities = data.entities[levelLocation].orEmpty().mapNotNull {
+            val value = rate(it)
+            if (value >= minRate) Entry.EntityEntry(it.entityId!!, value) else null
+        }.sortedByDescending { it.rate }
+        blockMap.clear()
+        for (block in data.blocks[levelLocation].orEmpty()) {
+            val value = rate(block)
+            if (value >= minRate) {
+                val pos = block.position
+                val key = packedChunk(pos.x shr 4, pos.z shr 4)
+                val timing = "${(value / 1000).roundToInt()} μs/t"
+                val label = when {
+                    block.locationAttribution == "caller" -> Component.translatable("text.ticksight.overlay_call_source", timing).string
+                    block.locationKind == "mapped_position_with_call_source" -> Component.translatable("text.ticksight.overlay_target_and_caller", timing).string
+                    else -> timing
                 }
-                .orEmpty()
-                .filter { it.rate >= ClientSettings.minRate }
-                .sortedByDescending { it.rate }
-
-        blocks =
-            data.blocks[levelLocation]
-                ?.map {
-                    Entry.BlockEntry(
-                        it.position,
-                        if (data.peakMode) it.peak.toDouble()
-                        else it.rate * (if (norm && ticks > 0) it.ticks.toDouble() / ticks else 1.0)
-                    )
-                }
-                ?.filter { it.rate >= ClientSettings.minRate }
-                .orEmpty()
-        blockMap = blocks.groupBy { ChunkPos(it.pos.x shr 4, it.pos.z shr 4) }
+                blockMap.getOrPut(key) { ArrayList() }.add(Entry.BlockEntry(pos, value, label))
+            }
+        }
 
         dataAvailable = true
     }
 
     inline fun loadSync(lvl: ClientLevel? = null) = synchronized(this) { this.load(lvl) }
+
+    @Synchronized
+    fun clear() {
+        entities = emptyList()
+        blockMap.clear()
+//? if <26.1 {
+        vertexBuf?.close()
+        vertexBuf = null
+//?}
+        dataAvailable = false
+    }
+
+    private inline fun nearbyBlocks(x: Double, z: Double, radius: Double, visit: (Entry.BlockEntry) -> Unit) {
+        val minX = floor((x - radius) / 16).toInt()
+        val maxX = floor((x + radius) / 16).toInt()
+        val minZ = floor((z - radius) / 16).toInt()
+        val maxZ = floor((z + radius) / 16).toInt()
+        if ((maxX.toLong() - minX + 1) * (maxZ.toLong() - minZ + 1) <= blockMap.size) {
+            for (cx in minX..maxX) for (cz in minZ..maxZ) {
+                blockMap[packedChunk(cx, cz)]?.forEach(visit)
+            }
+        } else {
+            for (bucket in blockMap.long2ObjectEntrySet().fastIterator()) {
+                if (ChunkPos.getX(bucket.longKey) in minX..maxX && ChunkPos.getZ(bucket.longKey) in minZ..maxZ)
+                    bucket.value.forEach(visit)
+            }
+        }
+    }
 
 //? if <26.1 {
     fun render(poseStack: PoseStack, partialTicks: Float, projection: Matrix4f) {
@@ -232,23 +261,15 @@ ShaderStateShard { GameRenderer.getPositionColorShader() }
 
         poseStack.pushPose()
 
-        if (dataAvailable || vertexBufPosition.distanceToSqr(camera.position) > 1_000_000) {
-            createVBO(camera)
-            dataAvailable = false
-        }
-
         synchronized(this) {
-            val cpos = ChunkPos(Minecraft.getInstance().player!!.blockPosition())
-            val dist = (ClientSettings.maxBlockDist / 16).coerceAtLeast(2)
-            for (x in (cpos.x - dist)..(cpos.x + dist)) {
-                for (y in (cpos.z - dist)..(cpos.z + dist)) {
-                    blockMap[ChunkPos(x, y)]?.forEach { entry ->
-                        val maxDist = ClientSettings.maxBlockDist * ClientSettings.maxBlockDist
-                        if (camera.blockPosition.distSqr(entry.pos) < maxDist) {
-                            drawBlock(entry, poseStack, camera, bufSrc)
-                        }
-                    }
-                }
+            if (dataAvailable || vertexBufPosition.distanceToSqr(camera.position) > 1_000_000) {
+                createVBO(camera)
+                dataAvailable = false
+            }
+            val radius = ClientSettings.maxBlockDist.coerceAtLeast(0).toDouble()
+            val distanceSquared = radius * radius
+            nearbyBlocks(camera.blockPosition.x.toDouble(), camera.blockPosition.z.toDouble(), radius) { entry ->
+                if (camera.blockPosition.distSqr(entry.pos) < distanceSquared) drawBlock(entry, poseStack, camera, bufSrc)
             }
 
             val maxEntityIndex = ClientSettings.maxEntityCount - 1
@@ -289,24 +310,30 @@ GameRenderer.getPositionColorShader()!!
         RenderSystem.enableDepthTest()
     }
 
-    fun createVBO(camera: Camera) {
-        TickSight.LOGGER.info("Initializing VBO")
+    private fun createVBO(camera: Camera) {
         vertexBuf?.close()
         vertexBuf = null
-        if (blocks.isEmpty()) {
-            vertexBufPosition = camera.position
-            return
+        vertexBufPosition = camera.position
+        val visible = ArrayList<Entry.BlockEntry>()
+        nearbyBlocks(camera.blockPosition.x.toDouble(), camera.blockPosition.z.toDouble(), 1200.0) {
+            if (it.pos.distSqr(camera.blockPosition) < 1_440_000) visible.add(it)
         }
-        val buf =
+        if (visible.isEmpty()) return
+        val initialBytes = 24 * renderType.format().vertexSize * visible.size.coerceAtMost(1024)
 //? if <1.21 {
-/*BufferBuilder(renderType.bufferSize() * blocks.size).also { it.begin(renderType.mode(), renderType.format()) }*/
+/*        val buffer = BufferBuilder(initialBytes).also { it.begin(renderType.mode(), renderType.format()) }
+        uploadOutlines(buffer, visible, camera)*/
 //?} else {
-BufferBuilder(ByteBufferBuilder(renderType.bufferSize() * blocks.size), renderType.mode(), renderType.format())
+        ByteBufferBuilder(initialBytes).use { storage ->
+            uploadOutlines(BufferBuilder(storage, renderType.mode(), renderType.format()), visible, camera)
+        }
 //?}
+    }
 
-        var stack = PoseStack()
+    private fun uploadOutlines(buf: BufferBuilder, visible: List<Entry.BlockEntry>, camera: Camera) {
+        val stack = PoseStack()
 
-        for (entry in blocks.filter { block -> block.pos.distSqr(camera.blockPosition) < 1_440_000 }) {
+        for (entry in visible) {
             drawBlockOutline(entry, stack, camera, buf)
         }
 
@@ -328,8 +355,6 @@ VertexBuffer.Usage.DYNAMIC
         vbuf.upload(rendered)
         VertexBuffer.unbind()
         vertexBuf = vbuf
-        vertexBufPosition = camera.position
-        dataAvailable = false
     }
 
     inline fun drawEntity(
@@ -343,9 +368,10 @@ VertexBuffer.Usage.DYNAMIC
         val entity = entry.entity ?: return
         if (entity.isRemoved) return
 
-        var text = "${(rate / 1000).roundToInt()} μs/t"
         val pos = entity.getPosition(partialTicks)
-        if (camera.position.distanceTo(pos) > ClientSettings.maxEntityDist) return
+        val radius = ClientSettings.maxEntityDist.toDouble()
+        if (radius < 0 || camera.position.distanceToSqr(pos) > radius * radius) return
+        var text = "${(rate / 1000).roundToInt()} μs/t"
         poseStack.pushPose()
         if (!entity.isAlive) {
             text += " [X]"
@@ -438,8 +464,8 @@ buf.addVertex(mat, x, y, z).setColor(r, g, b, a)
     ) {
         poseStack.pushPose()
 
-        val (pos, rate) = entry
-        val text = "${(rate / 1000).roundToInt()} μs/t"
+        val pos = entry.pos
+        val text = entry.text
 
         val col: Int = -0x1
         Vec3.atCenterOf(pos).subtract(camera.position).apply {
@@ -482,18 +508,19 @@ buf.addVertex(mat, x, y, z).setColor(r, g, b, a)
         val blockDistance = ClientSettings.maxBlockDist.toDouble().pow(2)
         val entityDistance = ClientSettings.maxEntityDist.toDouble().pow(2)
         synchronized(this) {
-            for (entry in blocks) {
+            nearbyBlocks(cameraPosition.x, cameraPosition.z, ClientSettings.maxBlockDist.coerceAtLeast(0).toDouble()) { entry ->
                 val position = Vec3.atCenterOf(entry.pos)
-                if (cameraPosition.distanceToSqr(position) > blockDistance) continue
+                if (cameraPosition.distanceToSqr(position) > blockDistance) return@nearbyBlocks
                 val color = entry.color
                 val fill = (color.a shl 24) or (color.r shl 16) or (color.g shl 8) or color.b
                 Gizmos.cuboid(entry.pos, GizmoStyle.strokeAndFill(color.hex, 1.0F, fill)).setAlwaysOnTop()
                 Gizmos.billboardText(
-                    "${(entry.rate / 1000).roundToInt()} μs/t", position,
+                    entry.text, position,
                     TextGizmo.Style.forColorAndCentered(-1)
                 ).setAlwaysOnTop()
             }
-            for (entry in entities.take(ClientSettings.maxEntityCount.coerceAtLeast(0))) {
+            for (index in 0 until minOf(entities.size, ClientSettings.maxEntityCount)) {
+                val entry = entities[index]
                 val entity = level.getEntity(entry.entityId) ?: continue
                 if (entity.isRemoved || cameraPosition.distanceToSqr(entity.position()) > entityDistance) continue
                 Gizmos.billboardText(

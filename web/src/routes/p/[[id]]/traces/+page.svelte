@@ -33,7 +33,7 @@
     : undefined;
   $: hasHistory = !!selected?.tickHistory?.times.length;
   $: mode = hasHistory ? readMode(params.get('mode'), data.profile.peakMode) : 'average';
-  $: peak = selected ? peakTick(selected) : undefined;
+  $: peak = mode === 'peak' && selected ? peakTick(selected) : undefined;
   $: tick = mode === 'peak' ? peak?.tick ?? 1 : readTick(params.get('tick'), data.timelineTicks);
   $: timing = selected && mode !== 'average'
     ? mode === 'peak' ? peak : instanceTiming(selected, tick)
@@ -72,7 +72,7 @@
     </div>
     <ValueControls
       {mode} {tick} lastTick={data.timelineTicks} tickStarts={data.profile.tickStarts}
-      hasPeaks={peak !== undefined} hasTicks={hasHistory && data.timelineTicks > 0}
+      hasPeaks={hasHistory} hasTicks={hasHistory && data.timelineTicks > 0}
       on:change={changeValues}
     />
     {#if mode === 'average'}

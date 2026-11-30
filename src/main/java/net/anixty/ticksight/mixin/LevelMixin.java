@@ -37,9 +37,9 @@ public abstract class LevelMixin {
         try {
             blockEntity.tick();
         } finally {
-            long duration = System.nanoTime() - start;
-            profiler.endTick(scope);
-            data.record(tick, duration);
+            long ended = System.nanoTime();
+            profiler.endTick(scope, start, ended);
+            data.record(tick, ended - start);
         }
     }
 }

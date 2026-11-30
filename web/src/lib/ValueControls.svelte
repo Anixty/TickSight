@@ -6,7 +6,7 @@
   import { createEventDispatcher } from 'svelte';
   import Minus from 'lucide-svelte/icons/minus';
   import Plus from 'lucide-svelte/icons/plus';
-  import { tickStartLabel, type ValueMode } from './profiling';
+  import { microseconds, tickStartLabel, type ValueMode } from './profiling';
   import type { Profile } from './types';
 
   export let mode: ValueMode = 'average';
@@ -14,6 +14,7 @@
   export let lastTick = 1;
   export let hasPeaks = false;
   export let hasTicks = false;
+  export let hasAverage = true;
   export let tickOnly = false;
   export let tickStarts: Profile['tickStarts'] = undefined;
 
@@ -23,6 +24,11 @@
   let hintLeft = 0, hintTop = 0;
   $: hintTick = tick;
   $: hint = tickStartLabel(tickStarts, hintTick);
+  $: wall = tickStarts?.elapsedNanos?.[tick - 1];
+  $: objects = tickStarts?.selectedObjectNanos?.[tick - 1];
+  $: hasWindowTimes = !!(tickStarts?.elapsedNanos || tickStarts?.selectedObjectNanos);
+  const observed = (value?: number): value is number => value !== undefined && Number.isSafeInteger(value) && value >= 0;
+  const spanTime = (nanos?: number) => observed(nanos) ? `${microseconds(nanos)} μs` : '—';
 
   function positionHint() {
     if (!showTickHint || !tickInput) return;
@@ -68,7 +74,7 @@
       <button
         type="button"
         aria-pressed={mode === option.value}
-        disabled={(option.value === 'peak' && !hasPeaks) || (option.value === 'tick' && !hasTicks)}
+        disabled={(option.value === 'average' && !hasAverage) || (option.value === 'peak' && !hasPeaks) || (option.value === 'tick' && !hasTicks)}
         class="h-8 rounded-md px-3 text-sm font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-neutral-300 disabled:opacity-40 {mode === option.value ? 'bg-neutral-600 text-white enabled:hover:bg-neutral-500' : 'enabled:hover:bg-neutral-700'}"
         on:click={() => chooseMode(option.value)}
       >{option.label}</button>
@@ -118,6 +124,12 @@
       ><Plus size={16} aria-hidden="true" /></button>
       <span class="whitespace-nowrap text-xs tabular-nums text-neutral-400">of {lastTick}</span>
     </div>
+    {#if hasWindowTimes}
+      <span class="text-xs tabular-nums text-neutral-300" title="Main-thread time from server pre-tick to post-tick entry. Selected object spans count overlaps once.">
+        Tick window {spanTime(wall)} · Measured object spans {spanTime(objects)}
+        · Remaining {spanTime(observed(wall) && observed(objects) && objects <= wall ? wall - objects : undefined)}
+      </span>
+    {/if}
   {/if}
 </div>
 

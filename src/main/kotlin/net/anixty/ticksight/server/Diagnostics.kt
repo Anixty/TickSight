@@ -12,7 +12,8 @@ import kotlin.math.roundToLong
 /** Capture resolved recording parameters and server state once, on the server thread. */
 internal fun captureRunDiagnostics(
     server: MinecraftServer, duration: ProfileDuration, sample: Boolean, peak: Boolean,
-    calls: CallProfile?, area: ProfileArea?, target: ProfileTarget, started: Boolean = true, layers: RecordingLayers = RecordingLayers()
+    calls: CallProfile?, area: ProfileArea?, target: ProfileTarget, started: Boolean = true,
+    layers: RecordingLayers = RecordingLayers(), locations: Boolean = false
 ): JsonObject {
     val settings = ServerSettings
     val loader = ArchitecturyTarget.getCurrentTarget()
@@ -45,16 +46,17 @@ internal fun captureRunDiagnostics(
         })
         if (started) put("settings", measurementSettings(settings))
         put("recording", recordingParameters(duration, sample, peak, calls, target.label(),
-            area?.label() ?: "All dimensions", started, settings, layers))
+            area?.label() ?: "All dimensions", started, settings, layers, locations))
     }
 }
 
 internal fun recordingParameters(
     duration: ProfileDuration, sample: Boolean, peak: Boolean, calls: CallProfile?,
-    target: String, scope: String, started: Boolean, settings: ServerSettingsData, layers: RecordingLayers = RecordingLayers()
+    target: String, scope: String, started: Boolean, settings: ServerSettingsData,
+    layers: RecordingLayers = RecordingLayers(), locations: Boolean = false
 ): JsonObject = buildJsonObject {
     put("started", started)
-    put("mode", if (calls != null) "calls" else if (sample) "sample" else "timings")
+    put("mode", if (locations) "locations" else if (calls != null) "calls" else if (sample) "sample" else "timings")
     put("layers", Json.encodeToJsonElement(layers))
     put("requestedDuration", buildJsonObject {
         put("amount", duration.amount)
@@ -84,6 +86,10 @@ internal fun measurementSettings(settings: ServerSettingsData): JsonObject = bui
     put("deviationMs", settings.deviation)
     put("includeJvmArgs", settings.includeJvmArgs)
     put("callTraceTickLimitMs", settings.callTraceTickLimitMs)
+    put("agentRetransformBudgetMsPerTick", settings.agentRetransformBudgetMsPerTick)
+    put("agentMaxClassesPerBatch", settings.agentMaxClassesPerBatch)
+    put("agentPrepareThreads", settings.agentPrepareThreads)
+    put("agentResetTickLag", settings.agentResetTickLag)
     put("callTraceMaxRepeats", settings.callTraceMaxRepeats)
     put("callTraceHardTickLimitMs", settings.callTraceHardTickLimitMs)
     put("callTraceMemoryLimitMiB", settings.callTraceMemoryLimitMiB)

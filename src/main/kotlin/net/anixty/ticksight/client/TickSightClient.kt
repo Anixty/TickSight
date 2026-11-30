@@ -52,6 +52,7 @@ object TickSightClient {
         }
         ClientPlayerEvent.CLIENT_PLAYER_QUIT.register {
             results = null
+            Overlay.clear()
             profileScreen.action = ProfileScreen.Action.UNAVAILABLE
         }
     }

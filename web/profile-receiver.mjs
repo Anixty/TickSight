@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, open, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { gunzip } from 'node:zlib';
@@ -43,8 +44,9 @@ export async function startProfileReceiver({
 
     async function pruneProfiles(newestId) {
         const entries = await readdir(profiles, { withFileTypes: true });
-        const saved = await Promise.all(entries
-            .filter(entry => entry.isFile() && PROFILE_FILE.test(entry.name))
+        const matching = entries.filter(entry => entry.isFile() && PROFILE_FILE.test(entry.name));
+        if (matching.length <= MAX_PROFILES) return;
+        const saved = await Promise.all(matching
             .map(async entry => ({ name: entry.name, modified: (await stat(resolve(profiles, entry.name))).mtimeMs })));
         saved.sort((a, b) => Number(b.name === `${newestId}.json`) - Number(a.name === `${newestId}.json`)
             || b.modified - a.modified || b.name.localeCompare(a.name));
@@ -86,7 +88,9 @@ export async function startProfileReceiver({
 
                 let json;
                 try {
-                    json = await unzip(Buffer.concat(chunks, length), { maxOutputLength: MAX_JSON_BYTES });
+                    const compressed = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, length);
+                    chunks.length = 0;
+                    json = await unzip(compressed, { maxOutputLength: MAX_JSON_BYTES });
                     const parsed = JSON.parse(json.toString('utf8'));
                     if (!Number.isInteger(parsed?.data?.ticks) || parsed.data.ticks < 0 ||
                         !Number.isInteger(parsed.data.timelineTicks) || parsed.data.timelineTicks < 0 ||
@@ -106,8 +110,17 @@ export async function startProfileReceiver({
 
             const match = request.method === 'GET' && PROFILE_PATH.exec(path);
             if (match) {
-                const file = await readFile(resolve(profiles, `${match[1]}.json`));
-                return reply(response, 200, file, 'application/json; charset=utf-8');
+                const file = await open(resolve(profiles, `${match[1]}.json`), 'r');
+                try {
+                    const info = await file.stat();
+                    if (!info.isFile()) return reply(response, 500, 'Could not process the profile.');
+                    if (response.destroyed) return;
+                    response.writeHead(200, responseHeaders('application/json; charset=utf-8'));
+                    await pipeline(file.createReadStream(), response);
+                } finally {
+                    await file.close();
+                }
+                return;
             }
             if (request.method === 'GET' && (path === '/' || VIEWER_PATH.test(path))) {
                 return reply(response, 200, await readFile(resolve(viewer, 'index.html')), CONTENT_TYPES['.html']);
@@ -123,6 +136,7 @@ export async function startProfileReceiver({
             }
             return reply(response, 404, 'Profile or endpoint not found.');
         } catch (error) {
+            if (response.destroyed && (error.code === 'ERR_STREAM_PREMATURE_CLOSE' || error.code === 'ECONNRESET')) return;
             if (error.code === 'ENOENT') return reply(response, 404, 'Profile not found.');
             console.error('Could not process the profile:', error.code ?? error.message);
             if (!response.headersSent) reply(response, 500, 'Could not process the profile.');
@@ -145,12 +159,16 @@ function parsePublicOrigin(value) {
     return url.origin;
 }
 
-function reply(response, status, body, contentType = 'text/plain; charset=utf-8') {
-    response.writeHead(status, {
+function responseHeaders(contentType) {
+    return {
         'Content-Type': contentType,
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'no-store',
-    });
+    };
+}
+
+function reply(response, status, body, contentType = 'text/plain; charset=utf-8') {
+    response.writeHead(status, responseHeaders(contentType));
     response.end(body);
 }
 

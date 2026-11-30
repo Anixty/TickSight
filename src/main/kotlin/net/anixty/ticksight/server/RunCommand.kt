@@ -44,6 +44,7 @@ internal enum class RunOption(
     SAMPLE("sample", "sample", flag = true, group = Group.COLLECTION),
     PEAK("peak", "peak", flag = true),
     CALLS("calls", "calls", flag = true, group = Group.COLLECTION),
+    LOCATIONS("locations", "locations", flag = true, group = Group.COLLECTION),
     FULL("full", "full", flag = true),
     NO_TICKETS("no-tickets", "no-tickets", flag = true, disables = setOf(RecordedLayer.TICKET_LEVELS, RecordedLayer.TICKET_SOURCES)),
     NO_RUNTIME("no-runtime", "no-runtime", flag = true, disables = setOf(RecordedLayer.RUNTIME)),
@@ -65,6 +66,7 @@ internal enum class RunOption(
     RADIUS("radius", "radius <distance[b|c]> <circle|sphere> [at <x y z>]", true),
     BOX("box", "box <from x y z> <to x y z>", true),
     CHUNKS("chunks", "chunks <x z> [to <x z>]", true),
+    XZ("xz", "xz \"minX,minZ,maxX,maxZ;...\"", true),
     ENTITY("entity", "entity <uuid|selector|numericId>", true),
     BLOCK("block", "block <x y z>", true),
     AT("at", "at <x y z>"), TO("to", "to <chunk x z>");
@@ -107,8 +109,7 @@ private val optionsByKeyword = RunOption.entries.associateBy { it.keyword }
 private data class RunStructure(
     val scope: RunOption? = null,
     val dimensionChosen: Boolean = false,
-    val continuationChosen: Boolean = false,
-    val layersChosen: Boolean = false
+    val continuationChosen: Boolean = false
 ) {
     fun allows(option: RunOption): Boolean = when (option) {
         RunOption.IN -> !dimensionChosen
@@ -126,8 +127,6 @@ private data class RunStructure(
     // report a rejected keyword at its start, even when more arguments follow.
     fun reject(word: String): Component? {
         val option = optionsByKeyword[word] ?: return serverText("text.ticksight.run_unknown_option", word)
-        if (option.layer != null) return serverText("text.ticksight.run_layer_position", word)
-        if (option == RunOption.NO_LAYERS) return duplicateOption(option)
         if (option.flag) return null
         return when {
             scope != null && scope.conflictsWith(option) -> scope.conflictMessage(option)
@@ -157,31 +156,6 @@ private class ModifierNode(
     }
 }
 
-/** The native list stays open only through this node's own redirect. Other options leave it. */
-private class LayerNode(
-    command: Command<CommandSourceStack>, redirect: CommandNode<CommandSourceStack>, suggestions: SuggestionProvider<CommandSourceStack>
-) : ArgumentCommandNode<CommandSourceStack, String>("layer", StringArgumentType.word(), command, { true }, redirect, null, false, suggestions) {
-    override fun parse(reader: StringReader, context: CommandContextBuilder<CommandSourceStack>) {
-        val start = reader.cursor
-        super.parse(reader, context)
-        val word = reader.string.substring(start, reader.cursor)
-        if (optionsByKeyword[word]?.layer != null) return
-        reader.cursor = start
-        throw SimpleCommandExceptionType(serverText("text.ticksight.run_layer_expected")).createWithContext(reader)
-    }
-}
-
-private class LayerGroupNode(command: Command<CommandSourceStack>, suggestions: SuggestionProvider<CommandSourceStack>) :
-    ArgumentCommandNode<CommandSourceStack, String>("layers", StringArgumentType.word(), command, { true }, null, null, false, suggestions) {
-    override fun parse(reader: StringReader, context: CommandContextBuilder<CommandSourceStack>) {
-        val start = reader.cursor
-        super.parse(reader, context)
-        if (reader.string.substring(start, reader.cursor) == "no-layers") return
-        reader.cursor = start
-        throw SimpleCommandExceptionType(serverText("text.ticksight.run_layer_group_expected")).createWithContext(reader)
-    }
-}
-
 /** Structural options advance through native argument nodes. Flags return to the current state. */
 internal class RunCommand {
     private val structuralOptions = RunOption.entries.filterNot { it.flag }
@@ -200,21 +174,6 @@ internal class RunCommand {
         anchor.addChild(ModifierNode("modifier", ::start, anchor, ::suggestModifiers, structure))
         for (option in structuralOptions) {
             if (structure.allows(option)) anchor.addChild(optionNode(option, structure.after(option)).build())
-        }
-        if (!structure.layersChosen) {
-            val closedStructure = structure.copy(layersChosen = true)
-            // A native word keeps server-owned availability suggestions; a literal would be
-            // proposed locally even when preceding negative flags already disabled all layers.
-            val group = LayerGroupNode(::start, ::suggestNoLayers)
-            completedOptions[group] = RunOption.NO_LAYERS
-            // The first ordinary flag closes the list; its continuations never offer positive layers.
-            val closed = ModifierNode("modifier", ::start, null, ::suggestModifiers, closedStructure)
-            addContinuations(closed, closedStructure)
-            group.addChild(closed)
-            // Structural options also leave the list, sharing the same native argument subtrees.
-            closed.children.filter { it !is ModifierNode }.forEach(group::addChild)
-            group.addChild(LayerNode(::start, group, ::suggestLayers))
-            anchor.addChild(group)
         }
     }
 
@@ -237,6 +196,7 @@ internal class RunCommand {
                 .suggests { _, builder -> suggestRadius(builder) }))
             RunOption.CHUNKS -> literal.then(Commands.argument("chunkX", IntegerArgumentType.integer())
                 .then(finish(Commands.argument("chunkZ", IntegerArgumentType.integer()))))
+            RunOption.XZ -> literal.then(finish(Commands.argument("rectangles", StringArgumentType.string())))
             RunOption.AT -> literal.then(finish(Commands.argument("center", Vec3Argument.vec3(false))))
             RunOption.TO -> literal.then(Commands.argument("toChunkX", IntegerArgumentType.integer())
                 .then(finish(Commands.argument("toChunkZ", IntegerArgumentType.integer()))))
@@ -245,22 +205,16 @@ internal class RunCommand {
     }
 
     private fun suggestModifiers(ctx: CommandContext<CommandSourceStack>, builder: SuggestionsBuilder): CompletableFuture<Suggestions> {
-        val completed = options(contexts(ctx, input = ctx.input.substring(0, builder.start))).map { it.first }.toSet()
-        val flags = RunOption.entries.filter { it.flag && it != RunOption.NO_LAYERS && it.canSuggest(completed) }
-        return suggestWithTooltips(builder, flags.map { it.keyword to it.description() })
-    }
-
-    private fun suggestLayers(ctx: CommandContext<CommandSourceStack>, builder: SuggestionsBuilder): CompletableFuture<Suggestions> {
-        val completed = options(contexts(ctx, input = ctx.input.substring(0, builder.start))).map { it.first }.toSet()
+        // Vanilla keeps only one pending ASK_SERVER request. Sibling providers would
+        // cancel each other's futures, leaving the client's combined result pending.
+        val ordered = options(contexts(ctx, input = ctx.input.substring(0, builder.start))).map { it.first }
+        val completed = ordered.toSet()
         val disabled = completed.filter { it != RunOption.NO_LAYERS }.flatMap { it.disables }.toSet()
-        val choices = RunOption.entries.filter { it.layer != null && it !in completed && it.layer !in disabled }
+        val listOpen = layerListOpen(ordered)
+        val choices = RunOption.entries.filter { option ->
+            option.flag && (option.canSuggest(completed) || listOpen && option.layer != null && option !in completed && option.layer !in disabled)
+        }
         return suggestWithTooltips(builder, choices.map { it.keyword to it.description() })
-    }
-
-    private fun suggestNoLayers(ctx: CommandContext<CommandSourceStack>, builder: SuggestionsBuilder): CompletableFuture<Suggestions> {
-        val completed = options(contexts(ctx, input = ctx.input.substring(0, builder.start))).map { it.first }.toSet()
-        val option = RunOption.NO_LAYERS
-        return suggestWithTooltips(builder, if (option.canSuggest(completed)) listOf(option.keyword to option.description()) else emptyList())
     }
 
     /**
@@ -301,7 +255,7 @@ internal class RunCommand {
     private fun options(parts: List<CommandContext<CommandSourceStack>>) = parts.flatMap { part ->
         part.nodes.mapNotNull { parsed ->
             val node = parsed.node
-            val option = if (node is ModifierNode || node is LayerNode) optionsByKeyword.getValue(StringArgumentType.getString(part, node.name))
+            val option = if (node is ModifierNode) optionsByKeyword.getValue(StringArgumentType.getString(part, node.name))
                 else completedOptions[node]
             option?.let { it to part }
         }
@@ -323,8 +277,11 @@ internal class RunCommand {
         val durationValue = ProfileDuration(amount, suffix == "t")
         val options = options(parts)
         val seen = mutableSetOf<RunOption>()
+        var layerListOpen = false
         for ((option, _) in options) {
             if (option in seen) return fail(ctx, duplicateOption(option))
+            if (option.layer != null && !layerListOpen) return fail(ctx, serverText("text.ticksight.run_layer_position", option.keyword))
+            if (option.layer == null) layerListOpen = option == RunOption.NO_LAYERS
             val conflict = seen.firstOrNull(option::conflictsWith)
             if (conflict != null) return fail(ctx, conflict.conflictMessage(option))
             seen.add(option)
@@ -363,6 +320,10 @@ internal class RunCommand {
                         if (to != null) IntegerArgumentType.getInteger(to, "toChunkX") else x,
                         if (to != null) IntegerArgumentType.getInteger(to, "toChunkZ") else z)
                 }
+                RunOption.XZ -> {
+                    val rects = parseXzRects(StringArgumentType.getString(part, "rectangles")) ?: return fail(ctx, "run_xz_invalid")
+                    area = ProfileArea.Xz(level.dimension(), rects)
+                }
                 RunOption.ENTITY -> {
                     val entity = if (has(part, "id")) level.getEntity(IntegerArgumentType.getInteger(part, "id"))
                         ?: return fail(ctx, "entity_not_found") else EntityArgument.getEntity(part, "target")
@@ -375,25 +336,48 @@ internal class RunCommand {
         }
         val peak = RunOption.PEAK in seen
         val sample = RunOption.SAMPLE in seen
-        var calls: CallProfile? = null
-        if (RunOption.CALLS in seen) {
-            if (!CallProfile.isAvailable()) return fail(ctx, "call_trace_agent_required")
-            if (ServerSettings.callTraceTickLimitMs < 1) return fail(ctx, "call_trace_bad_limit")
-            val repeats = if (RunOption.FULL in seen) -1 else ServerSettings.callTraceMaxRepeats
+        val locations = RunOption.LOCATIONS in seen
+        val recordCalls = RunOption.CALLS in seen
+        val settings = ServerSettings
+        val repeats = if (RunOption.FULL in seen) -1 else settings.callTraceMaxRepeats
+        if (recordCalls) {
+            if (settings.callTraceTickLimitMs < 1) return fail(ctx, "call_trace_bad_limit")
             if (repeats < -1) return fail(ctx, "call_trace_bad_repeats")
-            if (ServerSettings.callTraceHardTickLimitMs < 1 || ServerSettings.callTraceMemoryLimitMiB < 1 || ServerSettings.callTraceHeapReserveMiB < 0)
-                return fail(ctx, "call_trace_bad_budget")
-            calls = CallProfile(if (target === ProfileTarget.AllObjects && area != null) area.label() else target.label(),
-                ServerSettings.callTraceTickLimitMs, repeats, ServerSettings.callTraceHardTickLimitMs,
-                ServerSettings.callTraceMemoryLimitMiB, ServerSettings.callTraceHeapReserveMiB)
         }
+        val requestedMode = if (locations) AgentModes.LOCATIONS else if (recordCalls) AgentModes.CALLS else null
+        if (requestedMode != null && (settings.callTraceHardTickLimitMs < 1 ||
+                settings.callTraceMemoryLimitMiB < 1 || settings.callTraceHeapReserveMiB < 0))
+            return fail(ctx, "call_trace_bad_budget")
+        val profiler = TickSight.PROFILER
+        if (requestedMode != null && !profiler.acceptsPreparedMode(requestedMode))
+            return fail(ctx, "agent_mode_missing")
         val owner = ProfileOwner.command(ctx.source)
-        if (!TickSight.PROFILER.runWithDuration(ctx.source.server, owner, durationValue, sample, peak, calls, area, target,
-                layers = recordingLayers(seen)))
-            return fail(ctx, "profile_busy")
-        val message = if (calls != null) "call_trace_started" else if (peak) "profile_peak_started" else "profile_started"
-        val key = "text.ticksight." + message + if (durationValue.inTicks) "_ticks" else ""
-        ctx.source.sendSuccess({ if (calls != null) serverText(key, calls.targetLabel, amount, calls.limitMs) else serverText(key, amount) }, false)
+        val server = ctx.source.server
+        val layers = recordingLayers(seen)
+
+        fun start(): AgentCommandResult {
+            val calls = if (recordCalls) CallProfile(
+                if (target === ProfileTarget.AllObjects && area != null) area.label() else target.label(),
+                settings.callTraceTickLimitMs, repeats, settings.callTraceHardTickLimitMs,
+                settings.callTraceMemoryLimitMiB, settings.callTraceHeapReserveMiB
+            ) else null
+            if (!profiler.runWithDuration(server, owner, durationValue, sample, peak, calls, area, target,
+                    layers = layers, locations = locations))
+                return AgentCommandResult(serverText("text.ticksight.profile_busy"), false)
+            val message = when {
+                calls != null -> "call_trace_started"
+                locations -> "locations_started"
+                peak -> "profile_peak_started"
+                else -> "profile_started"
+            }
+            val key = "text.ticksight." + message + if (durationValue.inTicks) "_ticks" else ""
+            return AgentCommandResult(if (calls != null) serverText(key, calls.targetLabel, amount, calls.limitMs)
+                else serverText(key, amount))
+        }
+
+        val result = if (requestedMode == null) start() else profiler.withAgent(server, owner, requestedMode, ::start)
+        if (!result.success) return fail(ctx, result.message)
+        ctx.source.sendSuccess({ result.message }, false)
         return 1
     }
 
@@ -421,6 +405,9 @@ internal fun recordingLayers(options: Set<RunOption>): RecordingLayers {
     if (RunOption.NO_LAYERS in options) disabled.addAll(RecordedLayer.entries - options.mapNotNull { it.layer }.toSet())
     return RecordingLayers.without(disabled)
 }
+
+/** Only adjacent positive names keep this one modifier's whitelist open. */
+private fun layerListOpen(options: List<RunOption>) = options.lastOrNull { it.layer == null } == RunOption.NO_LAYERS
 
 private fun parseRadius(value: String): Double? {
     val (number, suffix) = radiusSyntax.matchEntire(value)?.destructured ?: return null

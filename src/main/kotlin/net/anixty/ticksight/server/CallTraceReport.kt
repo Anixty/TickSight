@@ -1,6 +1,18 @@
 package net.anixty.ticksight.server
 
 import kotlinx.serialization.Serializable
+import net.anixty.ticksight.agent.AgentSession
+
+@Serializable
+data class LateClassCoverage(
+    val observed: Int,
+    val instrumented: Int,
+    val overflow: Int,
+    val pendingAtStart: Int = 0,
+    val deferred: Boolean = false
+)
+
+internal fun AgentSession.LateClasses.coverage() = LateClassCoverage(observed(), instrumented(), overflow(), pendingAtStart(), deferred())
 
 @Serializable
 data class CallTraceReport(
@@ -15,7 +27,8 @@ data class CallTraceReport(
     val hardLimitMs: Int? = null,
     val memoryLimitMiB: Int? = null,
     val heapReserveMiB: Int? = null,
-    val reservedBytes: Long? = null
+    val reservedBytes: Long? = null,
+    val lateClasses: LateClassCoverage? = null
 ) {
     @Serializable
     data class Method(val className: String, val name: String, val descriptor: String)

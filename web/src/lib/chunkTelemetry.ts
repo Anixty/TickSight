@@ -1,5 +1,5 @@
 import type { ChunkState, ChunkTelemetry, ChunkTelemetryScope, TelemetryPlayer, RecordedLayers } from './types';
-import type { MapRect } from './heatmap';
+import type { CoveredChunk, MapRect } from './heatmap';
 
 type Change<T> = { tick: number; value: T | null };
 type ChunkHistory = { dimension: string; x: number; z: number; changes: Change<number>[] };
@@ -35,6 +35,8 @@ export function scopeContains(scope: ChunkTelemetryScope, dimension: string, x: 
   if (scope.dimension && scope.dimension !== dimension) return false;
   if (scope.minX !== undefined && x < scope.minX || scope.maxX !== undefined && x >= scope.maxX
     || scope.minZ !== undefined && z < scope.minZ || scope.maxZ !== undefined && z >= scope.maxZ) return false;
+  if (scope.rects && !scope.rects.some(rect => x >= rect.minX && x < rect.maxX && z >= rect.minZ && z < rect.maxZ))
+    return false;
   if (scope.kind === 'radius' && scope.radius !== undefined && scope.centerX !== undefined && scope.centerZ !== undefined)
     return Math.hypot(x - scope.centerX, z - scope.centerZ) <= scope.radius;
   return true;
@@ -58,7 +60,7 @@ export function chunkTelemetryIndex(raw: ChunkTelemetry | undefined) {
     return { ...unavailable(), data: null, dimensions: [] as string[], lastTick: 0,
       stateAt: (_tick: number) => unavailable(), chunksAt: (_dimension: string, _tick: number, _rect: MapRect) => [] as ChunkObservation[],
       playersAt: (_dimension: string, _tick: number) => [] as TelemetryPlayer[],
-      bounds: (_dimension: string) => null as MapRect | null,
+      loadedChunks: (_dimension: string) => [] as CoveredChunk[],
       scopeAt: (_tick: number) => null as ChunkTelemetryScope | null,
       chunkAt: (_dimension: string, _x: number, _z: number, _tick: number) => ({ ...unavailable(), chunk: null as ChunkObservation | null }) };
 
@@ -78,12 +80,6 @@ export function chunkTelemetryIndex(raw: ChunkTelemetry | undefined) {
   const players = new Map<string, TelemetryPlayer>();
   const playerFrames: Change<Map<string, TelemetryPlayer[]>>[] = [];
   const scopes: Change<ChunkTelemetryScope>[] = [];
-  const boundsByDimension = new Map<string, MapRect>();
-  function extend(dimension: string, minX: number, minZ: number, maxX: number, maxZ: number) {
-    const previous = boundsByDimension.get(dimension);
-    boundsByDimension.set(dimension, previous ? { minX: Math.min(previous.minX, minX), minZ: Math.min(previous.minZ, minZ),
-      maxX: Math.max(previous.maxX, maxX), maxZ: Math.max(previous.maxZ, maxZ) } : { minX, minZ, maxX, maxZ });
-  }
   let complete = raw.frames[0].tick - 1;
   let valid = true;
   for (const frame of raw.frames) {
@@ -105,7 +101,6 @@ export function chunkTelemetryIndex(raw: ChunkTelemetry | undefined) {
         if (!dimension) { dimension = { xs: [], columns: new Map() }; byDimension.set(name, dimension); }
         const column = dimension.columns.get(chunk.x) ?? [];
         column.push(history); dimension.columns.set(chunk.x, column);
-        extend(name, chunk.x * 16, chunk.z * 16, (chunk.x + 1) * 16, (chunk.z + 1) * 16);
       }
       history.changes.push({ tick: frame.tick, value: chunk.state });
     }
@@ -113,7 +108,6 @@ export function chunkTelemetryIndex(raw: ChunkTelemetry | undefined) {
     for (const chunk of frame.removedChunks ?? []) chunks.get(key(raw.dimensions[chunk.dimension], chunk.x, chunk.z))?.changes.push({ tick: frame.tick, value: null });
     for (const player of frame.players ?? []) {
       players.set(player.uuid, player);
-      extend(player.dimension, player.x, player.z, player.x + 1, player.z + 1);
     }
     for (const uuid of frame.removedPlayers ?? []) players.delete(uuid);
     if (frame.baseline || frame.players?.length || frame.removedPlayers?.length) {
@@ -121,15 +115,6 @@ export function chunkTelemetryIndex(raw: ChunkTelemetry | undefined) {
       for (const player of players.values()) { const list = dimensions.get(player.dimension) ?? [];
         list.push(player); dimensions.set(player.dimension, list); }
       playerFrames.push({ tick: frame.tick, value: dimensions });
-    }
-    const scope = frame.scope ?? at(scopes, frame.tick);
-    if (scope) {
-      const dimensions = scope.dimension ? [scope.dimension] : raw.dimensions;
-      if (scope.minX !== undefined && scope.maxX !== undefined && scope.minZ !== undefined && scope.maxZ !== undefined)
-        for (const dimension of dimensions) extend(dimension, scope.minX, scope.minZ, scope.maxX, scope.maxZ);
-      else if (scope.kind === 'radius' && scope.centerX !== undefined && scope.centerZ !== undefined && scope.radius !== undefined)
-        for (const dimension of dimensions) extend(dimension, scope.centerX - scope.radius, scope.centerZ - scope.radius,
-          scope.centerX + scope.radius, scope.centerZ + scope.radius);
     }
     complete = frame.tick;
   }
@@ -171,10 +156,19 @@ export function chunkTelemetryIndex(raw: ChunkTelemetry | undefined) {
     }
     return result;
   }
+  function loadedChunks(dimension: string): CoveredChunk[] {
+    const spatial = byDimension.get(dimension);
+    const loaded: CoveredChunk[] = [];
+    if (spatial) for (const column of spatial.columns.values()) for (const chunk of column) {
+      if (chunk.changes.some(change => change.tick <= complete && change.value !== null && states[change.value].loaded === true))
+        loaded.push({ x: chunk.x, z: chunk.z });
+    }
+    return loaded;
+  }
   function playersAt(dimension: string, tick: number) {
     if (!stateAt(tick).available) return [];
     return at(playerFrames, tick)?.get(dimension) ?? [];
   }
   return { available: true as const, reason: '', data: decoded, dimensions: raw.dimensions, lastTick: complete,
-    stateAt, scopeAt, chunkAt, chunksAt, playersAt, bounds: (dimension: string) => boundsByDimension.get(dimension) ?? null };
+    stateAt, scopeAt, chunkAt, chunksAt, loadedChunks, playersAt };
 }

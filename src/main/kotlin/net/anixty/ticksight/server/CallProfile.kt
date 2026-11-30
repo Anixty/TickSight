@@ -18,12 +18,18 @@ internal class CallProfile(
     var cutoff: CallTraceReport.Cutoff? = null
         private set
 
-    fun start() = recorder.start()
-    fun stop() = recorder.stop()
+    fun install(schedule: AgentSchedule) = recorder.install(net.minecraft.server.MinecraftServer::class.java, schedule.work)
+    fun cancelInstall() = recorder.cancelInstall()
+    fun activate() = recorder.activate()
+    fun use(agent: net.anixty.ticksight.agent.PreparedAgent) = recorder.use(agent)
+    fun freeze() = recorder.freeze()
+    fun restore() = recorder.restore()
+    fun restoration() = recorder.restoration()
     fun beginServerTick() = recorder.beginServerTick()
     fun beginTarget(tick: Int, targetId: Int): Boolean = recorder.beginTarget(targetId, tick)
     fun endTarget() = recorder.endTarget()
     fun canRecord(): Boolean = !recorder.hasExceededLimit()
+    fun lateClasses() = recorder.lateClasses().coverage()
 
     fun endServerTick(tick: Int): Boolean {
         val elapsed = recorder.endServerTick()
@@ -63,15 +69,9 @@ internal class CallProfile(
             hardLimitMs = hardLimitMs,
             memoryLimitMiB = memoryLimitMiB,
             heapReserveMiB = heapReserveMiB,
-            reservedBytes = recorder.reservedBytes()
+            reservedBytes = recorder.reservedBytes(),
+            lateClasses = lateClasses()
         )
     }
 
-    companion object {
-        fun isAvailable(): Boolean = try {
-            CallRecorder.isInstalled() && CallRecorder.apiVersion() == 4
-        } catch (_: LinkageError) {
-            false
-        }
-    }
 }

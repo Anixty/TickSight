@@ -16,7 +16,7 @@
     { name: 'Heatmap', path: `${basePath}/heatmap` },
     { name: 'Chunks', path: `${basePath}/chunks` },
     { name: 'Aggregate', path: `${basePath}/aggregated` },
-    { name: 'Traces', path: `${basePath}/traces`, hidden: !!data.profile.callTrace || !data.profile.traces },
+    { name: 'Traces', path: `${basePath}/traces`, hidden: !!data.profile.callTrace || !!data.profile.locations || !data.profile.traces },
     { name: 'Calls', path: `${basePath}/calls`, hidden: !data.profile.callTrace },
     { name: 'Info', path: `${basePath}/info` }
   ];

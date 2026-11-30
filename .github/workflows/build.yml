@@ -27,7 +27,7 @@ jobs:
       - name: Test the upload protocol locally
         run: ./gradlew -p upload-test check --console=plain
       - name: Build all Minecraft and loader variants
-        run: ./gradlew collectJars --console=plain
+        run: ./gradlew :call-trace-agent:check collectJars --console=plain
       - uses: actions/upload-artifact@v4
         with:
           name: ticksight-${{github.sha}}

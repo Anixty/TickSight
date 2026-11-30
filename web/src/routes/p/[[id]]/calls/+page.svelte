@@ -4,7 +4,7 @@
   import ValueControls from '$lib/ValueControls.svelte';
   import TreeViewControls from '$lib/TreeViewControls.svelte';
   import FlameGraph from '$lib/FlameGraph.svelte';
-  import { callFlameTree } from '$lib/flamegraph';
+  import { callFlameTree, elapsedLabel } from '$lib/flamegraph';
   import { instanceCallTicks, readTick } from '$lib/profiling';
   import type { CallMethod, CallTrace, MethodCall } from '$lib/types';
   import type { LayoutData } from '../$types';
@@ -28,15 +28,16 @@
   $: selectedObject = requestedObject === null
     ? objects[0]
     : objects.find((object) => String(object.id) === requestedObject);
-  $: tickTrees = trace && selectedObject ? instanceCallTicks(trace, selectedObject.entry) : undefined;
+  $: tickTrees = trace && selectedObject ? trace.objectTicks[selectedObject.id] : undefined;
   $: tick = readTick(requestedTick ?? Object.keys(tickTrees ?? {})[0] ?? null, lastTick);
   $: calls = tickTrees?.[tick] ?? [];
   $: hasTimings = calls[0]?.elapsedNanos != null;
   $: activeSort = hasTimings || sort === 'name' || sort === 'per-parent' ? sort : 'name';
-  $: selfTimes = callSelfTimes(calls);
+  $: timing = callTimes(calls);
+  $: selfTimes = timing.selfTimes;
   $: metricValues = callMetricValues(calls, selfTimes, hasTimings ? heatMetric : 'per-parent');
   $: children = groupByParent(calls, trace?.methods ?? [], metricValues, activeSort);
-  $: heatScores = siblingHeatScores(calls.length, children, metricValues);
+  $: heatScores = view === 'tree' && colorRows ? siblingHeatScores(calls.length, children, metricValues) : [];
   $: flameTree = view === 'flame' && hasTimings
     ? callFlameTree(calls, trace?.methods ?? [], children, selfTimes, heatMetric)
     : undefined;
@@ -44,19 +45,30 @@
   function recordedObjects(trace: CallTrace | undefined, groups: LayoutData['entries']) {
     if (!trace) return [];
 
-    return groups.flatMap(({ name: dimension, entries }) => entries.flatMap((entry) => {
+    const matched = groups.flatMap(({ name: dimension, entries }) => entries.flatMap((entry) => {
       const id = entry.callTargetId;
       return id != null && instanceCallTicks(trace, entry) ? [{ id, entry, dimension }] : [];
     })).sort((a, b) => b.entry.rate - a.entry.rate);
+    const seen = new Set(matched.map(object => object.id));
+    const objects: { id: number; entry?: LayoutData['entries'][number]['entries'][number]; dimension?: string }[] = [...matched];
+    for (const id of Object.keys(trace.objectTicks).map(Number)) {
+      if (!seen.has(id)) objects.push({ id });
+    }
+    return objects;
   }
 
-  function callSelfTimes(calls: MethodCall[]) {
+  function callTimes(calls: MethodCall[]) {
     const times = calls.map((call) => call.untracedCalls ? undefined : call.elapsedNanos);
-    for (const { parent, elapsedNanos } of calls) {
+    let omittedCalls = 0, omittedNanos: number | undefined = 0;
+    for (const { parent, elapsedNanos, untracedCalls, untracedNanos } of calls) {
+      if (untracedCalls) {
+        omittedCalls += untracedCalls;
+        omittedNanos = omittedNanos == null || untracedNanos == null ? undefined : omittedNanos + untracedNanos;
+      }
       const time = times[parent];
       if (time != null) times[parent] = elapsedNanos == null ? undefined : time - elapsedNanos;
     }
-    return times.map((time) => time == null ? undefined : Math.max(0, time));
+    return { selfTimes: times.map((time) => time == null ? undefined : Math.max(0, time)), omittedCalls, omittedNanos };
   }
 
   function callMetricValues(calls: MethodCall[], selfTimes: (number | undefined)[], metric: CallMetric) {
@@ -145,8 +157,9 @@
             {#if !selectedObject}<option value="" disabled>Choose an object</option>{/if}
             {#each objects as { id, entry, dimension } (id)}
               <option value={id}>
-                {entry.type}{entry.entityId != null ? ` #${entry.entityId}` : ''}
-                · ({entry.position.x}, {entry.position.y}, {entry.position.z}) · {dimension}
+                {#if entry}{entry.type}{entry.entityId != null ? ` #${entry.entityId}` : ''}
+                  · ({entry.position.x}, {entry.position.y}, {entry.position.z}) · {dimension}
+                {:else}Target #{id}{/if}
               </option>
             {/each}
           </select>
@@ -192,7 +205,7 @@
         </button>
       {/if}
     </div>
-    {#if selectedObject}
+    {#if selectedObject?.entry}
       {@const pos = selectedObject.entry.position}
       <p class="text-sm text-neutral-400">{selectedObject.dimension} · ({pos.x}, {pos.y}, {pos.z})</p>
     {/if}
@@ -207,9 +220,11 @@
           Recording stopped to preserve {trace.heapReserveMiB ?? 256} MiB of JVM heap headroom on tick {trace.cutoff.tick}.
         {:else if trace.cutoff.reason === 'report_size'}
           Recording stopped at the 128 MiB report budget on tick {trace.cutoff.tick}.
-        {:else}
+        {:else if !trace.cutoff.reason || trace.cutoff.reason === 'tick_time'}
           Recording stopped on tick {trace.cutoff.tick}. The server tick took
           {(trace.cutoff.elapsedNanos / 1_000_000).toFixed(3)} ms with a {trace.limitMs} ms limit.
+        {:else}
+          Recording stopped on tick {trace.cutoff.tick} · {trace.cutoff.reason.replaceAll('_', ' ')}.
         {/if}
         Partial report.
       </p>
@@ -217,10 +232,13 @@
     {#if trace.skippedClasses || trace.skippedMethods}
       <p class="text-sm text-amber-200">
         The agent skipped {trace.skippedClasses ?? 0} classes and {trace.skippedMethods ?? 0}
-        constructors during instrumentation.
+        methods during instrumentation.
       </p>
     {/if}
     {#if calls.length}
+      {#if timing.omittedCalls}
+        <p class="text-sm text-amber-200">Descendants omitted for {timing.omittedCalls.toLocaleString()} {timing.omittedCalls === 1 ? 'invocation' : 'invocations'}{timing.omittedNanos != null ? ` · ${elapsedLabel(timing.omittedNanos)}` : ''}.</p>
+      {/if}
       {#key `${$page.params.id ?? ''}/${selectedObject?.id ?? ''}/${tick}`}
         {#if view === 'flame'}
           {#if flameTree}

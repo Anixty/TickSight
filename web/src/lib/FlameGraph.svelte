@@ -48,9 +48,23 @@
   };
   let navigation: Navigation | undefined;
 
-  $: originalLayout = layoutFlame(tree);
-  $: layout = layoutFlame(tree, root);
-  $: colors = flameColoring(tree, layout);
+  const plainColors: ReturnType<typeof flameColoring> = { scores: [], denominator: 0, maximum: 1 };
+  function viewsFor(tree: FlameTree) {
+    const full = layoutFlame(tree);
+    let currentRoot = 0, layout = full;
+    let colors: ReturnType<typeof flameColoring> | undefined;
+    return { full, at(root: number, colored: boolean) {
+      if (root !== currentRoot) {
+        currentRoot = root;
+        layout = root === 0 ? full : layoutFlame(tree, root);
+        colors = undefined;
+      }
+      return { layout, colors: colored ? colors ??= flameColoring(tree, layout) : plainColors };
+    } };
+  }
+  $: views = viewsFor(tree);
+  $: originalLayout = views.full;
+  $: ({ layout, colors } = views.at(root, colored));
   $: bodyHeight = Math.max(0, layout.rows.length - layout.path.length) * rowHeight;
   // A long path scrolls naturally before its last rows stick. It never consumes the whole viewport.
   $: pathTop = Math.min(0, Math.floor(screenHeight * 0.35 / rowHeight) * rowHeight - layout.path.length * rowHeight);
@@ -271,8 +285,7 @@
 
   async function selectRoot(index: number, source: 'pointer' | 'keyboard') {
     const version = ++focusVersion;
-    const next = layoutFlame(tree, index);
-    const nextColors = flameColoring(tree, next);
+    const { layout: next, colors: nextColors } = views.at(index, colored);
     const previous = navigation;
     cancelAnimationFrame(animationFrame);
     animationFrame = 0;

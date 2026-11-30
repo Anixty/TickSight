@@ -45,9 +45,9 @@ public abstract class ServerLevelMixin {
         try {
             state.tick(level, pos, blockState);
         } finally {
-            long duration = System.nanoTime() - start;
-            profiler.endTick(scope);
-            data.record(tick, duration);
+            long ended = System.nanoTime();
+            profiler.endTick(scope, start, ended);
+            data.record(tick, ended - start);
         }
     }
 */
@@ -76,9 +76,9 @@ public abstract class ServerLevelMixin {
         try {
             state.tick(level, pos);
         } finally {
-            long duration = System.nanoTime() - start;
-            profiler.endTick(scope);
-            data.record(tick, duration);
+            long ended = System.nanoTime();
+            profiler.endTick(scope, start, ended);
+            data.record(tick, ended - start);
         }
     }
 //?}
@@ -106,9 +106,9 @@ public abstract class ServerLevelMixin {
         try {
             state.tick(level, pos, random);
         } finally {
-            long duration = System.nanoTime() - start;
-            profiler.endTick(scope);
-            data.record(tick, duration);
+            long ended = System.nanoTime();
+            profiler.endTick(scope, start, ended);
+            data.record(tick, ended - start);
         }
     }
 
@@ -126,9 +126,9 @@ public abstract class ServerLevelMixin {
         try {
             consumer.accept(entity);
         } finally {
-            long duration = System.nanoTime() - start;
-            profiler.endTick(scope);
-            data.record(tick, duration);
+            long ended = System.nanoTime();
+            profiler.endTick(scope, start, ended);
+            data.record(tick, ended - start);
         }
     }
 

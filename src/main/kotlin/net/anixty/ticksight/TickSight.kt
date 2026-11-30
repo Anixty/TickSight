@@ -12,6 +12,7 @@ import net.minecraft.resources.Identifier as ResourceLocation
 import net.minecraft.resources.ResourceLocation
 //?}
 import net.minecraft.server.MinecraftServer
+import net.minecraft.server.dedicated.DedicatedServer
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.entity.player.Player
 import net.anixty.ticksight.net.BetterChannel
@@ -19,7 +20,6 @@ import net.anixty.ticksight.net.C2SPacket
 import net.anixty.ticksight.net.S2CPacket
 import net.anixty.ticksight.server.TICKSIGHT_COMMAND
 import net.anixty.ticksight.server.Profiler
-import net.anixty.ticksight.server.ProfilingGate
 import net.anixty.ticksight.server.ServerSettings
 import org.apache.logging.log4j.LogManager
 import org.apache.logging.log4j.Logger
@@ -37,6 +37,7 @@ object TickSight {
     )
     val LOGGER: Logger = LogManager.getLogger("TickSight")
     private val profiler = lazy(::Profiler)
+    private var startedServer: MinecraftServer? = null
     val PROFILER: Profiler by profiler
     internal var handleClientPacket: (S2CPacket) -> Unit = {}
 
@@ -95,15 +96,22 @@ object TickSight {
         CHANNEL.register { packet: S2CPacket.Availability, _ -> handleClientPacket(packet) }
 
         TickEvent.SERVER_PRE.register { server ->
-            if (ProfilingGate.isRunning()) PROFILER.beforeTick(server)
+            if (profiler.isInitialized()) PROFILER.beforeTick(server)
         }
 
         TickEvent.SERVER_POST.register { server ->
             if (profiler.isInitialized()) PROFILER.afterTick(server)
         }
 
-        LifecycleEvent.SERVER_STOPPING.register {
-            if (profiler.isInitialized()) PROFILER.cancel()
+        LifecycleEvent.SERVER_STARTED.register { server ->
+            if (startedServer === server) return@register
+            startedServer = server
+            ServerSettings.agentPrepareOnStart.mode?.let { PROFILER.prepareOnStart(server, it) }
+        }
+
+        LifecycleEvent.SERVER_STOPPING.register { server ->
+            if (startedServer === server) startedServer = null
+            if (profiler.isInitialized()) PROFILER.cancel(jvmExit = server is DedicatedServer)
         }
 
         CommandRegistrationEvent.EVENT.register { dispatcher, _, _ ->

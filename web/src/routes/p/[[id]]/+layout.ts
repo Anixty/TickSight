@@ -1,35 +1,29 @@
 import { localData, localReportFile } from '$lib/stores';
 import { get } from 'svelte/store';
 import type { DataWithDiagnostics, InstanceEntry, Profile, ReportFileDetails } from '../../../lib/types';
+import { combineMapPeriods, normalizeLocationHistories } from '../../../lib/profiling';
 import { error } from '@sveltejs/kit';
 
 export const ssr = false;
 
-const getEntries = (profile: Profile) => {
-  if (!profile) return [];
-  let entityMap = new Map(Object.entries(profile.entities));
-  let globalTicks = profile.ticks;
-  let result: {
+const getEntries = (blocks: Profile['blocks'], entities: Profile['entities'], globalTicks: number) => {
+  const result: {
     name: string;
     rate: number;
     entries: InstanceEntry[];
   }[] = [];
-  const dimensions = new Set([...Object.keys(profile.blocks), ...Object.keys(profile.entities)]);
-  for (let name of dimensions) {
-    let combined = [
-      ...(entityMap.get(name) ?? []).map((entry, index) => ({
-        ...entry, source: 'entities' as const, index
-      })),
-      ...(profile.blocks[name] ?? []).map((entry, index) => ({
-        ...entry, source: 'blocks' as const, index
-      }))
-    ].map((entry) => ({
-      ...entry,
-      rate: globalTicks > 0 ? entry.rate * entry.ticks / globalTicks : 0
-    }));
+  const dimensions = new Set([...Object.keys(blocks), ...Object.keys(entities)]);
+  for (const name of dimensions) {
+    const combined: InstanceEntry[] = [];
     let rate = 0;
-    for (let e of combined) {
-      rate += e.rate;
+    for (const source of ['entities', 'blocks'] as const) {
+      const rows = (source === 'entities' ? entities : blocks)[name] ?? [];
+      for (let index = 0; index < rows.length; index++) {
+        const entry = rows[index];
+        const normalized = globalTicks > 0 ? entry.rate * entry.ticks / globalTicks : 0;
+        combined.push({ ...entry, rate: normalized, source, index });
+        rate += normalized;
+      }
     }
     combined.sort((a, b) => b.rate - a.rate);
     result.push({
@@ -69,14 +63,18 @@ export async function load({ params, fetch }) {
       typeof diagnostics?.owner?.name !== 'string' || (profile.callTrace && !profile.callTrace.objectTicks)) {
     error(400, 'Expected a TickSight report');
   }
-  const entries = getEntries(profile);
-  const hasHistory = entries.some(({ entries }) => entries.some((entry) => entry.tickHistory?.times.length));
+  normalizeLocationHistories(profile);
+  const entries = getEntries(profile.blocks, profile.entities, profile.ticks);
+  const betweenEntries = profile.locations
+    ? getEntries(profile.locations.betweenBlocks, profile.locations.betweenEntities, profile.ticks) : [];
+  let allEntries: typeof entries;
   return {
     profile,
     diagnostics,
     reportFile,
     entries,
-    timelineTicks: profile.timelineTicks,
-    hasHistory
+    betweenEntries,
+    getAllEntries: () => allEntries ??= combineMapPeriods(entries, betweenEntries),
+    timelineTicks: profile.locations?.betweenTicks.length ? Math.max(profile.timelineTicks, 1) : profile.timelineTicks
   };
 }

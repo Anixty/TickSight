@@ -1,56 +1,82 @@
 <script lang="ts">
-  import { copyProfileCommand, copyTPCommand } from '$lib/utils';
+  import { copyCommand, copyTPCommand } from '$lib/utils';
   import { page } from '$app/stores';
   import ValueControls from '$lib/ValueControls.svelte';
-  import { entryValue, instanceTiming, instanceCallTicks, instanceCallsUrl, instanceTraceUrl, readMode, readTick } from '$lib/profiling';
+  import ResizableTable from '$lib/ResizableTable.svelte';
+  import { indexTickSources, tickSource } from '$lib/tickSources';
+  import { colocatedBlockEntities, describeLocation, entryValue, handlerInPeriod, isCapability, instanceTiming, instanceCallTicks, instanceCallsUrl,
+    instanceTraceUrl, locationHandlerKey, locationHandlerLabel, mappedHandlerEntries, profileCommand, shortOperation,
+    readMapPeriod, readMode, readTick, microseconds, tickOperation } from '$lib/profiling';
   import type { PageData } from './$types';
-  import { parseMapRects, inRects } from '$lib/heatmap';
+  import { parseMapRects, inRects, isRectSelected, mapCell } from '$lib/heatmap';
 
   export let data: PageData;
 
   const WINDOW_SIZE = 100;
 
   let query = '';
+  $: period = data.profile.locations ? readMapPeriod($page.url.searchParams, 'tick') : 'tick';
   $: requestedMode = $page.url.searchParams.get('mode');
-  $: mode = readMode(requestedMode === 'tick' && !data.hasHistory ? null : requestedMode, data.profile.peakMode);
+  $: hasAverage = !data.profile.locations || data.profile.ticks > 0;
+  $: mode = hasAverage ? readMode(requestedMode === 'tick' && !hasHistory ? null : requestedMode, data.profile.peakMode)
+    : requestedMode === 'peak' && hasPeaks ? 'peak' : 'tick';
   $: tick = readTick($page.url.searchParams.get('tick'), data.timelineTicks);
   $: basePath = $page.params.id ? `/p/${$page.params.id}` : '/p';
 
-  $: hasPeaks = data.entries.some(({ entries }) => entries.length > 0);
+  $: work = $page.url.searchParams.get('work');
+  $: sourceIndex = indexTickSources(data.profile);
+  $: handlers = work ? data.profile.locations?.phases?.handlers.filter(candidate =>
+    handlerInPeriod(candidate, period) && (work === '*' || locationHandlerKey(candidate) === work)) : undefined;
+  $: groups = work && data.profile.locations ? mappedHandlerEntries(handlers ?? [], data.profile.ticks)
+    : period === 'all' ? data.getAllEntries() : period === 'between' ? data.betweenEntries : data.entries;
+  $: hasPeaks = groups.some(({ entries }) => entries.length > 0);
+  $: hasHistory = !!data.profile.tickStarts?.elapsedNanos?.length
+    || groups.some(({ entries }) => entries.some(entry => !!entry.tickHistory?.times.length));
   $: mapRects = parseMapRects($page.url.searchParams);
   $: mapDimension = $page.url.searchParams.get('dimension');
   $: mapSource = $page.url.searchParams.get('source');
-  $: filtered = data.entries.filter(group => !mapDimension || group.name === mapDimension).map(group => ({
+  $: needsColocated = data.profile.locations && groups.some(group =>
+    group.entries.some(entry => isCapability(entry) && !entry.locationDetail));
+  $: colocated = needsColocated ? colocatedBlockEntities(data.getAllEntries()) : undefined;
+  $: filtered = groups.filter(group => !mapDimension || group.name === mapDimension).map(group => ({
     ...group,
     entries: group.entries.filter(entry => (!mapSource || mapSource === 'all' || entry.source === mapSource)
-      && (!mapRects.length || inRects(entry.position.x, entry.position.z, mapRects))
+      && (!mapRects.length || (entry.locationKind === 'chunk' ? isRectSelected(mapRects, mapCell(entry.position.x, entry.position.z, 16))
+        : inRects(entry.position.x, entry.position.z, mapRects)))
       && (!mapRects.length || mode !== 'tick' || instanceTiming(entry, tick) !== undefined))
   }));
 
-  $: dim_map = filtered.map(({ name: dim, entries }) => {
+  $: describedGroups = filtered.map(({ name: dim, entries }) => ({ dim, entries: entries.map(entry => {
+    const description = describeLocation(entry, colocated?.get(dim), false);
+    const operation = !data.profile.locations && tickOperation(entry.locationKind);
+    return { ...entry, ...description, details: operation ? [operation, ...description.details] : description.details };
+  }) }));
+  $: search = query.trim().toLowerCase();
+  $: rankedGroups = describedGroups.map(({ dim, entries }) => {
     const values = entries.map((entry) => ({ ...entry, rate: entryValue(entry, mode, tick) }));
-    return {
-      dim,
-      rate: values.reduce((total, entry) => total + entry.rate, 0),
-      enabled: true,
-      offset: 0,
-      entries: values
-        .filter((i) => i.type.includes(query))
-        .sort((a, b) => b.rate - a.rate)
-    };
+    const rate = values.reduce((total, entry) => total + entry.rate, 0);
+    const partial = mode === 'tick' && entries.some(entry => !entry.tickHistory);
+    return { dim, rate, partial, entries: values.sort((a, b) => b.rate - a.rate) };
   });
+  $: dim_map = rankedGroups.map(({ dim, rate, partial, entries }) => ({
+    dim, rate, partial, enabled: true, offset: 0,
+    entries: search ? entries.filter(entry => entry.type.toLowerCase().includes(search)
+      || entry.title.toLowerCase().includes(search) || entry.details.some(value => value.toLowerCase().includes(search))) : entries
+  }));
 </script>
 
 {#if mapRects.length}
   <div class="flex flex-wrap items-center gap-3 py-2 text-sm text-neutral-300">
-    <span>Map selection · {mapRects.length} {mapRects.length === 1 ? 'rectangle' : 'rectangles'} · {mapSource ?? 'all'}</span>
+    <span>Map selection · {mapRects.length} {mapRects.length === 1 ? 'rectangle' : 'rectangles'} · {mapSource ?? 'all'}
+      {data.profile.locations ? ` · ${period === 'all' ? 'all periods' : period === 'between' ? 'between-tick tasks' : 'server ticks'}` : ''}</span>
+    {#if handlers?.length}<span>{work === '*' ? 'All recorded operations' : shortOperation(locationHandlerLabel(handlers[0]))}</span>{/if}
     <a class="text-blue-400" href={basePath}>Clear filter</a>
   </div>
 {/if}
 
 <div class="w-full flex flex-wrap gap-3 py-2">
   <ValueControls
-    {mode} {tick} {hasPeaks} hasTicks={data.hasHistory && data.timelineTicks > 0} lastTick={data.timelineTicks} tickStarts={data.profile.tickStarts}
+    {mode} {tick} {hasAverage} {hasPeaks} hasTicks={hasHistory && data.timelineTicks > 0} lastTick={data.timelineTicks} tickStarts={data.profile.tickStarts}
     on:change={(event) => { mode = event.detail.mode; tick = event.detail.tick; }}
   />
   <input
@@ -59,49 +85,57 @@
     class="min-w-0 flex-1 bg-neutral-900 focus:outline-none"
   />
 </div>
-<table class="border-b w-full">
-  {#each dim_map as { dim, rate, enabled, entries, offset }}
+<ResizableTable tableId="individual">
+  {#each dim_map as { dim, rate, partial, enabled, entries, offset }}
     {@const slice = entries.slice(offset, Math.min(offset + WINDOW_SIZE, entries.length))}
+    <tbody>
     <tr class="border-b h-min [&>*]:font-bold">
-      <td on:click={(_) => (enabled = !enabled)} class="cursor-pointer">
+      <td><button type="button" class="text-left" aria-expanded={enabled} on:click={() => (enabled = !enabled)}>
         <span>{enabled ? '-' : '+'} {dim}</span>
         <span>&mdash; {entries.length} entries</span>
-      </td>
-      <td>
+      </button></td>
+      <td colspan="3">
         {#if mode === 'peak'}Peak μs/t
-        {:else if mode === 'tick'}{Math.round(rate / 1000)} μs · tick {tick}
-        {:else}{Math.round(rate / 1000)} μs/t average{/if}
+        {:else if mode === 'tick'}{microseconds(rate)} μs · tick {tick}{partial ? ' · partial history' : ''}
+        {:else}{microseconds(rate)} μs/t average{/if}
       </td>
-      <td>Position</td>
     </tr>
+    </tbody>
     <tbody hidden={!enabled}>
-      <tr
-        class="cursor-pointer text-blue-400"
-        on:click={(_) => (offset -= WINDOW_SIZE)}
-        hidden={offset == 0}
-      >
-        <span class="pl-4 select-none">&minus;</span>
-      </tr>
+      {#if offset > 0}
+        <tr><td colspan="4"><button type="button" aria-label="Previous entries" class="pl-4 text-blue-400" on:click={() => (offset -= WINDOW_SIZE)}>&minus;</button></td></tr>
+      {/if}
       {#each slice as entry}
         {@const { x, y, z } = entry.position}
         <tr class="border-b border-b-neutral-600">
-          <td class="pl-4">{entry.type}</td>
-          <td>{Math.round(entry.rate / 1000)} {mode === 'tick' ? 'μs' : 'μs/t'}</td>
-          <td class="w-[30%]">
-            <div class="min-w-[30%] inline-block">
-              ({x}, {y}, {z})
+          <td class="pl-4">
+            <span>{entry.title}</span>
+            {#if entry.details.length}<small class="block text-neutral-400" title={entry.details.join(' · ')}>{entry.details.join(' · ')}</small>{/if}
+          </td>
+          <td>
+            {#if mode === 'tick' && !entry.tickHistory}—
+            {:else}{microseconds(entry.rate)} {mode === 'tick' ? 'μs' : 'μs/t'}{/if}
+            {#if mode === 'tick' && entry.tickHistory}
+              {@const calls = instanceTiming(entry, tick)?.calls ?? 0}
+              <small class="block text-neutral-400">{calls} {calls === 1 ? 'call' : 'calls'}</small>
+            {/if}
+          </td>
+          <td>{tickSource(sourceIndex, dim, entry, period, mode, tick, !!work)}</td>
+          <td>
+            <div class="inline-block">
+              {entry.locationKind === 'chunk' ? `Chunk ${Math.floor(x / 16)}, ${Math.floor(z / 16)}` : `(${x}, ${y}, ${z})`}
             </div>
 
-            <button
+            {#if entry.locationKind !== 'chunk'}<button
               type="button"
               class="text-blue-400"
               on:click={(_) => {
-                copyTPCommand(dim, entry.entityId ?? entry.position);
+                copyTPCommand(dim, data.profile.locations ? entry.position : entry.entityId ?? entry.position);
               }}
             >
               Visit
-            </button>
-            {#if !data.profile.callTrace || instanceCallTicks(data.profile.callTrace, entry)}
+            </button>{/if}
+            {#if !data.profile.locations && (!data.profile.callTrace || instanceCallTicks(data.profile.callTrace, entry))}
               <a
                 class="ml-3 text-blue-400"
                 href={data.profile.callTrace
@@ -109,21 +143,17 @@
                   : instanceTraceUrl(basePath, dim, entry, mode, tick)}
               >{data.profile.callTrace ? 'Calls' : 'Stack trace'}</a>
             {/if}
-            <button
+            {#if entry.locationKind !== 'chunk'}<button
               type="button"
               class="ml-3 text-blue-400"
-              on:click={() => copyProfileCommand(dim, entry)}
-            >Profile</button>
+              on:click={() => copyCommand(profileCommand(dim, entry, data.profile.locations ? 'locations' : 'calls'))}
+            >Profile</button>{/if}
           </td>
         </tr>
       {/each}
-      <tr
-        class="cursor-pointer text-blue-400"
-        on:click={(_) => (offset += WINDOW_SIZE)}
-        hidden={offset + WINDOW_SIZE > entries.length}
-      >
-        <span class="pl-4 select-none">&plus;</span>
-      </tr>
+      {#if offset + WINDOW_SIZE < entries.length}
+        <tr><td colspan="4"><button type="button" aria-label="Next entries" class="pl-4 text-blue-400" on:click={() => (offset += WINDOW_SIZE)}>&plus;</button></td></tr>
+      {/if}
     </tbody>
   {/each}
-</table>
+</ResizableTable>

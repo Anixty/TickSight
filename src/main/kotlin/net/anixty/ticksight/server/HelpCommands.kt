@@ -6,11 +6,13 @@ import net.minecraft.commands.Commands
 import net.minecraft.network.chat.Component
 import net.anixty.ticksight.util.suggestCommand
 
-private val helpTopics = listOf("run", "scopes", "calls", "settings", "commands")
+private val helpTopics = listOf("run", "scopes", "calls", "agent", "settings", "commands")
 private val examples = mapOf(
-    "run" to listOf("/ticksight run 3", "/ticksight run 60t peak sample", "/ticksight run 5 no-layers players visibility", "/ticksight run 6t box ~-8 ~-8 ~-8 ~8 ~8 ~8 peak calls"),
+    "run" to listOf("/ticksight run 3", "/ticksight run 60t peak sample", "/ticksight run 5 locations no-layers", "/ticksight run 6t box ~-8 ~-8 ~-8 ~8 ~8 ~8 peak calls"),
     "scopes" to listOf("/ticksight run 3s radius 1c circle at ~ ~ ~ sample", "/ticksight run 3s radius 8b sphere", "/ticksight run 6t chunks -1 0 to 0 1 peak calls", "/ticksight run 3s in minecraft:the_nether", "/ticksight run 20t entity @e[type=minecraft:armor_stand,limit=1] sample", "/ticksight run 6t block ~ ~-1 ~ calls full"),
     "calls" to listOf("/ticksight run 6t calls peak", "/ticksight run 6t entity @e[type=minecraft:armor_stand,limit=1] calls full", "/ticksight run 6t in minecraft:overworld block ~ ~-1 ~ calls full"),
+    "agent" to listOf("/ticksight agent prepare calls", "/ticksight agent prepare locations", "/ticksight agent prepare all",
+        "/ticksight agent status", "/ticksight agent restore", "/ticksight agent cache locations", "/ticksight agent cache stop"),
     "settings" to listOf("/ticksight configure", "/ticksight set traceInterval 0.1", "/ticksight set allowedPlayers \"[]\"", "/ticksight set uploadURL \"\""),
     "commands" to listOf("/ticksight stop", "/ticksight configure", "/ticksight set callTraceMaxRepeats 128", "/ticksight allow @s", "/ticksight deny @s", "/ticksight tp minecraft:overworld position ~ ~ ~", "/ticksight reset")
 )

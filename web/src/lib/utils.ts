@@ -4,6 +4,10 @@ import type { Entry, Position } from './types';
 
 export async function copyProfileCommand(dimension: string, entry: Entry) {
   const command = profileCommand(dimension, entry);
+  await copyCommand(command);
+}
+
+export async function copyCommand(command: string) {
   try {
     await window.navigator.clipboard.writeText(command);
     notification.set(`Copied ${command} to clipboard`);

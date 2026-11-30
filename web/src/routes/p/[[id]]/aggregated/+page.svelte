@@ -1,39 +1,84 @@
 <script lang="ts">
+  import ResizableTable from '$lib/ResizableTable.svelte';
+  import { afterNavigate } from '$app/navigation';
+  import { page } from '$app/stores';
   import type { Entry, Profile } from '$lib/types';
+  import { entryInMapRects, parseMapRects } from '$lib/heatmap';
+  import { callSourceLabel, handlerInPeriod, instanceTiming, locationHandlerKey, locationHandlerLabel, mappedHandlerEntries,
+    microseconds, readMapPeriod, readTick, tickOperation } from '$lib/profiling';
   import type { PageData } from './$types';
 
   export let data: PageData;
 
-  function getAggregateData(profile: Profile) {
-    let entries = [
-      ...(Object.values(profile.blocks).flat() as Entry[]),
-      ...(Object.values(profile.entities).flat() as Entry[])
-    ];
-    let aggregateMap: Map<string, { duration: number; count: number }> = new Map();
-    for (const e of entries) {
-      let val = aggregateMap.get(e.type) ?? { duration: 0, count: 0 };
-      val.duration += e.rate * e.ticks;
-      val.count++;
-      aggregateMap.set(e.type, val);
-    }
-    return Array.from(aggregateMap.entries()).sort(([_1, a], [_2, b]) => {
-      return b.duration - a.duration;
-    });
+  function mapSelection(data: PageData, params: URLSearchParams) {
+    if (!params.has('xz')) return;
+    const rects = parseMapRects(params);
+    const dimension = params.get('dimension') ?? '';
+    const source = params.get('source') ?? 'all';
+    const period = readMapPeriod(params, 'tick');
+    const work = params.get('work');
+    const handlers = work ? data.profile.locations?.phases?.handlers.filter(handler => handlerInPeriod(handler, period)
+      && (work === '*' || locationHandlerKey(handler) === work)) ?? [] : [];
+    const groups = work ? mappedHandlerEntries(handlers, data.profile.ticks, dimension)
+      : period === 'all' ? data.getAllEntries() : period === 'between' ? data.betweenEntries : data.entries;
+    const candidates = groups.find(group => group.name === dimension)?.entries ?? [];
+    // Peak drilldowns carry the map selection's common peak tick.
+    const perTick = params.get('mode') === 'tick' || params.get('mode') === 'peak';
+    const tick = readTick(params.get('tick'), data.timelineTicks);
+    const workLabel = work === '*' ? 'All recorded operations' : handlers[0] && locationHandlerLabel(handlers[0]);
+    return { candidates, rects, dimension, source, period, perTick, tick, workLabel };
   }
 
-  $: aggregates = getAggregateData(data.profile);
-  $: total = aggregates.reduce((acc, [, { duration }]) => acc + duration, 0);
+  function getAggregateData(profile: Profile, selection: ReturnType<typeof mapSelection>) {
+    const aggregateMap = new Map<string, { type: string; operation?: string; duration: number; count: number }>();
+    function add(entry: Entry, duration: number) {
+      const operation = profile.locations ? callSourceLabel(entry) : tickOperation(entry.locationKind);
+      const key = operation ? `${operation}\0${entry.type}` : entry.type;
+      const val = aggregateMap.get(key);
+      if (val) { val.duration += duration; val.count++; }
+      else aggregateMap.set(key, { type: entry.type, operation, duration, count: 1 });
+    }
+    if (selection) {
+      for (const entry of selection.candidates) {
+        if (selection.source !== 'all' && entry.source !== selection.source || !entryInMapRects(entry, selection.rects)) continue;
+        const value = selection.perTick ? instanceTiming(entry, selection.tick)?.time : entry.rate;
+        if (value !== undefined) add(entry, value);
+      }
+    } else {
+      for (const source of [profile.blocks, profile.entities]) {
+        for (const rows of Object.values(source)) for (const entry of rows) add(entry, entry.rate * entry.ticks);
+      }
+    }
+    return [...aggregateMap.values()].sort((a, b) => b.duration - a.duration);
+  }
+
+  let fromHeatmap = false;
+  afterNavigate(({ from }) => { fromHeatmap = from?.route.id === '/p/[[id]]/heatmap'; });
+  $: selection = mapSelection(data, $page.url.searchParams);
+  $: unit = selection && !selection.perTick ? 'μs/t' : 'μs';
+  $: aggregates = getAggregateData(data.profile, selection);
+  $: total = aggregates.reduce((acc, { duration }) => acc + duration, 0);
 </script>
 
-<table class="w-full ml-1">
-  <tr class="">
-    <td>Name</td>
-    <td>Time spent</td>
-  </tr>
-  {#each aggregates as [name, { duration, count }]}
+{#if selection}
+  <div class="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm text-neutral-300">
+    <span>Map selection · {selection.dimension} · {selection.source} · {selection.rects.length} {selection.rects.length === 1 ? 'rectangle' : 'rectangles'}</span>
+    {#if data.profile.locations}<span>{selection.period === 'all' ? 'All work' : selection.period === 'between' ? 'Between-tick tasks' : 'In server ticks'}</span>{/if}
+    {#if selection.workLabel}<span>{selection.workLabel}</span>{/if}
+    <span>{selection.perTick ? `Tick ${selection.tick}` : 'Average'} · Selection total {microseconds(total)} {unit}</span>
+    {#if fromHeatmap}<button class="text-blue-400" on:click={() => history.back()}>Back to Heatmap</button>{/if}
+    <a class="text-blue-400" href={$page.url.pathname}>Clear filter</a>
+  </div>
+  {#if !aggregates.length}<p class="py-1 text-sm text-neutral-400">No recorded entries in this selection.</p>{/if}
+{/if}
+
+<ResizableTable tableId="aggregated">
+  <tbody>
+  {#each aggregates as { type, operation, duration, count }}
     <tr>
-      <td><span class="font-semibold">{name}</span> x{count}</td>
-      <td>{Math.round(duration / 1000)} μs ({((100 * duration) / total).toFixed(1)}%)</td>
+      <td><span class="font-semibold">{type}</span> x{count}{#if operation}<small class="block text-neutral-400">{operation}</small>{/if}</td>
+      <td>{microseconds(duration)} {unit}{total > 0 ? ` (${((100 * duration) / total).toFixed(1)}%)` : ''}</td>
     </tr>
   {/each}
-</table>
+  </tbody>
+</ResizableTable>

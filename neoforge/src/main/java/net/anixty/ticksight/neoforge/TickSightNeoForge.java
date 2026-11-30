@@ -15,7 +15,6 @@ public class TickSightNeoForge {
     public TickSightNeoForge() {
         Remapper.modLoader = ModLoader.FORGE;
         NeoForgeTelemetry.init();
-
         init();
 
         if (

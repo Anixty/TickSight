@@ -163,10 +163,8 @@ class ProfileScreen : Screen(Component.translatable("screen.ticksight.profile"))
                     Component.translatable("text.ticksight.overlay"),
                     Overlay.enabled,
                 ) {
-                    if (it) {
-                        synchronized(Overlay) { Overlay.load() }
-                    }
                     Overlay.enabled = it
+                    if (it) Overlay.loadSync() else Overlay.clear()
                 },
             )
 
@@ -398,10 +396,8 @@ class ProfileScreen : Screen(Component.translatable("screen.ticksight.profile"))
                     Component.translatable("text.ticksight.overlay"),
                     Overlay.enabled
                 ) {
-                    if (it) {
-                        synchronized(Overlay) { Overlay.load() }
-                    }
                     Overlay.enabled = it
+                    if (it) Overlay.loadSync() else Overlay.clear()
                 }
             )
 

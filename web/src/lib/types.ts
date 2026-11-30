@@ -5,9 +5,72 @@ export interface Profile {
   traces?: Trace;
   peakMode?: boolean;
   timelineTicks: number;
-  tickStarts?: { epochMillis: number; offsetsMillis: number[] };
+  tickStarts?: { epochMillis: number; offsetsMillis: number[]; elapsedNanos?: number[]; selectedObjectNanos?: number[] };
   callTrace?: CallTrace;
   chunkTelemetry?: ChunkTelemetry;
+  locations?: LocationsReport;
+}
+
+export interface LocationCoverage {
+  tick: number;
+  elapsedNanos: number;
+  exactNanos: number;
+  chunkNanos: number;
+  worldNanos: number;
+  unknownNanos: number;
+  callerNanos?: number;
+  outsideNanos: number;
+  partial: boolean;
+}
+
+export interface LateClassCoverage {
+  observed: number;
+  instrumented: number;
+  overflow: number;
+  pendingAtStart?: number;
+  deferred?: boolean;
+}
+
+export interface LocationsReport {
+  scoped: boolean;
+  ticks: LocationCoverage[];
+  betweenTicks: LocationCoverage[];
+  betweenBlocks: Record<string, Entry[]>;
+  betweenEntities: Record<string, Entry[]>;
+  hooks: string[];
+  skippedClasses: number;
+  uninstrumentedReceiverTypes?: number;
+  cutoff?: string;
+  queuedFrom?: { tick: number; betweenTicks: boolean; dimension: string; x: number; y: number; z: number; tasks: number }[];
+  lateClasses?: LateClassCoverage;
+  phases?: {
+    supported: string[];
+    handlers: LocationHandler[];
+    handlerOverflow: number;
+  };
+  spatialGain?: {
+    tick: number;
+    betweenTicks: boolean;
+    partial: boolean;
+    exactOutsideOrdinaryTicksNanos: number;
+    chunkOutsideOrdinaryTicksNanos: number;
+    newExactNanos: number;
+    exactFromChunkNanos: number;
+    changedExactNanos: number;
+    newChunkNanos: number;
+  }[];
+}
+
+export interface LocationHandler {
+  phase: string;
+  dispatchRoot?: string;
+  betweenTicks?: boolean | null;
+  name?: string | null;
+  resolved: boolean;
+  sample: string[];
+  ticks: LocationCoverage[];
+  locations: { dimension: string; operation?: string | null; entry: Entry }[];
+  worlds: Record<string, LocationCoverage[]>;
 }
 
 export interface ChunkTelemetryScope {
@@ -15,6 +78,7 @@ export interface ChunkTelemetryScope {
   dimension?: string;
   minX?: number; maxX?: number; minZ?: number; maxZ?: number;
   centerX?: number; centerZ?: number; radius?: number;
+  rects?: { minX: number; minZ: number; maxX: number; maxZ: number }[];
 }
 export interface ChunkTicketSource {
   dimension: string; x: number; z: number; type: string; typeId?: string; level: number;
@@ -104,7 +168,7 @@ export interface CallTrace {
   cutoff?: {
     tick: number;
     elapsedNanos: number;
-    reason?: 'tick_time' | 'hard_tick_time' | 'memory' | 'heap' | 'report_size';
+    reason?: string;
     recordingElapsedNanos?: number;
     limit?: number;
     reservedBytes?: number;
@@ -117,6 +181,7 @@ export interface CallTrace {
   memoryLimitMiB?: number;
   heapReserveMiB?: number;
   reservedBytes?: number;
+  lateClasses?: LateClassCoverage;
 }
 
 export interface Position {
@@ -136,6 +201,20 @@ export interface Entry {
   traces?: Trace;
   peak: number;
   tickHistory?: TickHistory;
+  locationKind?: string;
+  locationAttribution?: 'caller';
+  locationTargetDimension?: string;
+  locationOperation?: string;
+  locationHandler?: string;
+  locationPhase?: string;
+  locationWorkKey?: string;
+  locationDetail?: {
+    api?: string;
+    side?: string;
+    block?: string;
+    blockEntity?: string;
+    entity?: string;
+  };
 }
 
 export interface TickHistory {
@@ -184,6 +263,9 @@ export interface Diagnostics {
   jvmFlagsSanitized?: boolean;
   server?: ServerDiagnostics;
   settings?: {
+    agentRetransformBudgetMsPerTick?: number;
+    agentResetTickLag?: boolean;
+    agentPrepareThreads?: number;
     traceIntervalMs?: number;
     deviationMs?: number;
     includeJvmArgs?: boolean;
@@ -194,8 +276,12 @@ export interface Diagnostics {
     callTraceHeapReserveMiB?: number;
   };
   recording?: {
+    agentPrepared?: 'calls' | 'locations' | 'all';
+    agentRetransformBudgetMsPerTick?: number;
+    agentResetTickLag?: boolean;
+    agentPrepareThreads?: number;
     started?: boolean;
-    mode?: 'timings' | 'sample' | 'calls';
+    mode?: 'timings' | 'sample' | 'calls' | 'locations';
     requestedDuration?: { amount: number; unit: 'ticks' | 'seconds' };
     initialView?: 'average' | 'peak';
     target?: string;
@@ -204,6 +290,7 @@ export interface Diagnostics {
     samplingDeviationNanos?: number;
     stopReason?: string;
     completed?: boolean;
+    coveragePartial?: boolean;
     tickets?: boolean;
     layers?: RecordedLayers;
     calls?: {

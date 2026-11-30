@@ -7,15 +7,12 @@
 
   $: if (files && files?.length > 0) {
     const file = files[0];
-    file.arrayBuffer().then((data) => {
-      try {
-        let string_data = new TextDecoder().decode(data);
-        $localData = JSON.parse(string_data);
-        $localReportFile = { bytes: file.size, source: 'file', fileName: file.name };
-        goto('/p');
-      } catch (e) {
-        $notification = `Couldn't open ${file.name}: ${e}`;
-      }
+    file.text().then((text) => {
+      $localData = JSON.parse(text);
+      $localReportFile = { bytes: file.size, source: 'file', fileName: file.name };
+      goto('/p');
+    }).catch((e) => {
+      $notification = `Couldn't open ${file.name}: ${e}`;
     });
   }
 </script>

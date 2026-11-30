@@ -3,6 +3,7 @@ package net.anixty.ticksight.server
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap
 import net.anixty.ticksight.mixin.*
 import net.anixty.ticksight.util.locationId
+import net.anixty.ticksight.util.packedChunk as packed
 import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ChunkHolder
@@ -20,29 +21,33 @@ import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
-import kotlin.math.ceil
 
 /** Reads existing holders/futures/tickets, never a chunk request, task, future join or force-load. */
 internal class ChunkTelemetryCollector(
-    private val area: ProfileArea?, private val target: ProfileTarget, private val layers: RecordingLayers = RecordingLayers()
+    private val area: ProfileArea?, private val target: ProfileTarget, private val layers: RecordingLayers,
+    memoryBudget: Long
 ) {
     private val initialScope = currentScope()
-    // Leave three quarters of the existing archive limit for object histories/call trees.
-    // The other bound is the existing configured recording memory budget; neither is a type/count filter.
-    private val timeline = TelemetryTimeline(initialScope, minOf(
-        ServerSettings.callTraceMemoryLimitMiB * 1_048_576L, MAX_PROFILE_BYTES / 4), layers.ticketSources, layers.visibility)
+    private val timeline = TelemetryTimeline(initialScope, memoryBudget, layers.ticketSources, layers.visibility,
+        maxWireBytes = minOf(memoryBudget, MAX_PROFILE_BYTES / 2))
     private val tickBudgetNanos = ServerSettings.callTraceTickLimitMs * 1_000_000L
     private val heapReserve = ServerSettings.callTraceHeapReserveMiB * 1_048_576L
-    private val dimensions = LinkedHashSet<String>()
+    private val dimensions = LinkedHashMap<String, Int>()
     private var deadline = 0L
     private var operations = 0
     private var lastTick = 0
     private val actors = LinkedHashMap<String, TelemetryActor>()
-    private fun packed(x: Int, z: Int): Long = (x.toLong() and 0xffffffffL) or (z.toLong() shl 32)
+    private val influenceOrder = compareBy<TelemetryInfluence>({ checkBudget(); it.source }, { it.computedLevel }, { it.channel })
+    private val managedOrder = compareBy<TelemetryManagedSource>({ checkBudget(); it.modId }, { it.mode }, { it.key })
+    private val ticketIdOrder = Comparator<Int> { a, b -> checkBudget(); a.compareTo(b) }
     private fun unpack(value: Long) = ChunkPos(ChunkPos.getX(value), ChunkPos.getZ(value))
 
     private fun checkBudget() {
         if ((++operations and 63) != 0) return
+        checkRemainingBudget()
+    }
+
+    private fun checkRemainingBudget() {
         if (System.nanoTime() - deadline >= 0) throw TelemetryLimit("tick_time")
         val runtime = Runtime.getRuntime()
         if (runtime.maxMemory() - runtime.totalMemory() + runtime.freeMemory() < heapReserve) throw TelemetryLimit("heap")
@@ -56,48 +61,41 @@ internal class ChunkTelemetryCollector(
         deadline = System.nanoTime() + tickBudgetNanos
         operations = 63
         try {
-            timeline.beginFrame()
+            timeline.beginFrame(tick)
             checkBudget()
-            val scope = currentScope()
+            val scope = if (target is ProfileTarget.EntityTarget) currentScope() else initialScope
+            val bounds = scope.chunkBounds()
             val online = layers.read(layers.players || layers.visibility || layers.ticketSources) { server.playerList.players }.orEmpty()
-            val players = layers.read(layers.players) {
-                online.filter { scope.contains(it.level().dimension().locationId().toString(), it.x, it.z) }
-            }.orEmpty()
-            val knownPlayers = layers.read(layers.ticketSources) { online.associateBy { it.uuid } }.orEmpty()
             timeline.work(256L * online.size)
-            val chunks = HashMap<TelemetryChunkKey, Int>()
+            val knownPlayers = layers.read(layers.ticketSources) { online.associateBy { checkBudget(); it.uuid } }.orEmpty()
+            val playersByLevel = layers.read(layers.visibility) { online.groupBy { checkBudget(); it.level() } }
             for (level in server.allLevels) {
                 checkBudget()
                 val dimension = level.dimension().locationId().toString()
                 if (scope.dimension != null && scope.dimension != dimension) continue
-                dimensions.add(dimension)
+                val dimensionId = dimensions.getOrPut(dimension) { dimensions.size }
                 if (!layers.chunks) continue
-                val dimensionId = dimensions.indexOf(dimension)
+                if (bounds != null && (bounds.minX > bounds.maxX || bounds.minZ > bounds.maxZ)) continue
+                val frameWork = timeline.dimensionStart()
                 val map = level.chunkSource.chunkMap
                 val access = map as ChunkMapAccessor
                 val updating = access.`ticksight$getUpdatingChunks`()
                 val visible = access.`ticksight$getVisibleChunks`()
                 val pendingUnloads = access.`ticksight$getPendingUnloads`()
-                val watchers = layers.read(layers.visibility) { watchers(map, online.filter { it.level() === level }, dimension, scope) }
+                val watchers = playersByLevel?.let { watchers(map, it[level].orEmpty(), dimension, scope, bounds) }
                 val ticketIndex = layers.read(layers.ticketSources) { tickets(level, dimension, scope, knownPlayers) }
                 val managed = layers.read(layers.ticketSources) {
                     ChunkTelemetryPlatform.managedSources?.snapshot(level, { packed ->
                         checkBudget()
-                        val pos = unpack(packed)
-                        scope.intersectsChunk(dimension, pos.x, pos.z)
+                        scope.intersectsChunk(dimension, ChunkPos.getX(packed), ChunkPos.getZ(packed))
                     }, { bytes ->
                         checkBudget()
                         timeline.work(bytes)
-                    }).orEmpty()
+                    })
                 }
-                val seen = HashSet<Long>()
-                for (holders in listOf(updating, visible, pendingUnloads)) for (entry in holders.long2ObjectEntrySet()) {
-                    checkBudget()
-                    val packed = entry.longKey
-                    if (!seen.add(packed)) continue
-                    val holder = entry.value
+                fun observe(packed: Long, holder: ChunkHolder) {
                     val pos = holder.pos
-                    if (!scope.intersectsChunk(dimension, pos.x, pos.z)) continue
+                    if (!scope.intersectsChunk(dimension, pos.x, pos.z)) return
                     // Sources may use the effective graph internally to find propagated candidates;
                     // their own native levels remain part of each source, not the disabled map layer.
                     val loadingLevel = layers.read(layers.ticketLevels || layers.ticketSources) { holder.ticketLevel }
@@ -119,8 +117,11 @@ internal class ChunkTelemetryCollector(
                     val blocksReady = layers.read(layers.runtime) { ready(holder.tickingChunkFuture) }
                     val entitiesReady = layers.read(layers.runtime) { ready(holder.entityTickingChunkFuture) }
                     val forced = layers.read(layers.runtime) { ChunkTelemetryPlatform.chunkForceTicks?.test(map.distanceManager, packed) }
-                    timeline.work(96)
-                    chunks[TelemetryChunkKey(dimensionId, pos.x, pos.z)] = timeline.state(TelemetryChunkState(
+                    val inView = watchers?.inView?.get(packed).orEmpty()
+                    val pending = watchers?.pending?.get(packed).orEmpty()
+                    val inViewId = watchers?.let { timeline.watcherSet(inView) }
+                    val trackedId = inViewId?.let { timeline.trackedWatcherSet(inView, pending, it) }
+                    val state = timeline.state(TelemetryChunkState(
                         layers.read(layers.runtime) { fullReady == true || nativeChunk is LevelChunk },
                         layers.read(layers.runtime) { holder.fullStatus.name }, generation,
                         layers.read(layers.generation && layers.ticketLevels) {
@@ -128,39 +129,65 @@ internal class ChunkTelemetryCollector(
                         },
                         loadingLevel.takeIf { layers.ticketLevels }, simulationLevel.takeIf { layers.ticketLevels },
                         fullReady, blocksReady, entitiesReady, layers.read(layers.visibility) { visible.containsKey(packed) },
-                        watchers?.let { timeline.watcherSet(it.tracked[packed]?.sorted().orEmpty()) },
-                        ticketIndex?.let { timeline.directTicketSet(it.direct[packed]?.sorted().orEmpty()) },
+                        trackedId,
+                        ticketIndex?.let { timeline.directTicketSet(it.direct[packed]?.apply { if (size > 1) sortWith(ticketIdOrder) }.orEmpty()) },
                         ticketIndex?.let { timeline.influenceSet(it.influences(pos.x, pos.z, checkNotNull(loadingLevel), checkNotNull(simulationLevel))) },
                         layers.read(layers.runtime) { blocksReady == true && (forced == true || map.distanceManager.inBlockTickingRange(packed)) },
                         layers.read(layers.runtime) { entitiesReady == true && (forced == true || map.distanceManager.inEntityTickingRange(packed)) }, forced,
-                        if (managed == null) emptyList() else managed[packed].orEmpty().map { value ->
+                        managed?.get(packed)?.map { value ->
                             checkBudget()
                             val uuid = value.key as? UUID
                             val player = uuid?.let(knownPlayers::get)?.also(::rememberActor)
-                            val entity = uuid?.let(level::getEntity)
-                            val owner = player?.let { TelemetryTicketOwner("player", it.uuid.toString(), it.gameProfile.name) }
-                                ?: entity?.let { TelemetryTicketOwner("entity", it.uuid.toString(), value.modId) }
+                            val entity = if (player == null) uuid?.let(level::getEntity) else null
+                            val owner = player?.let { TelemetryTicketOwner("player", it.stringUUID, it.gameProfile.name) }
+                                ?: entity?.let { TelemetryTicketOwner("entity", it.stringUUID, value.modId) }
                                 ?: TelemetryTicketOwner("mod", name = value.modId)
                             TelemetryManagedSource("neoforge_forced", value.mode, value.modId,
                                 value.key.toString().takeUnless { uuid != null && entity == null && player == null },
                                 value.key.javaClass.name, owner)
-                        }.sortedWith(compareBy({ it.modId }, { it.mode }, { it.key })), layers.read(layers.runtime) { pendingUnloads.containsKey(packed) },
-                        watchers?.let { timeline.watcherSet(it.inView[packed]?.sorted().orEmpty()) },
+                        }?.sortedWith(managedOrder).orEmpty(), layers.read(layers.runtime) { pendingUnloads.containsKey(packed) },
+                        inViewId,
                         //? if <=1.20.1 {
                         /*null*/
                         //?} else {
-                        watchers?.let { timeline.watcherSet(it.pending[packed]?.sorted().orEmpty()) }
+                        watchers?.let { timeline.watcherSet(pending) }
                         //?}
                     ))
+                    timeline.observeChunk(dimensionId, packed, state)
                 }
+                val holderCount = updating.size.toLong() + visible.size + pendingUnloads.size
+                if (bounds != null && bounds.fits(holderCount)) {
+                    for (z in bounds.minZ..bounds.maxZ) for (x in bounds.minX..bounds.maxX) {
+                        checkBudget()
+                        val key = packed(x, z)
+                        val holder = updating[key] ?: visible[key] ?: pendingUnloads[key] ?: continue
+                        observe(key, holder)
+                    }
+                } else {
+                    for (entry in updating.long2ObjectEntrySet().fastIterator()) {
+                        checkBudget()
+                        observe(entry.longKey, entry.value)
+                    }
+                    for (entry in visible.long2ObjectEntrySet().fastIterator()) {
+                        checkBudget()
+                        if (!updating.containsKey(entry.longKey)) observe(entry.longKey, entry.value)
+                    }
+                    for (entry in pendingUnloads.long2ObjectEntrySet().fastIterator()) {
+                        checkBudget()
+                        if (!updating.containsKey(entry.longKey) && !visible.containsKey(entry.longKey)) observe(entry.longKey, entry.value)
+                    }
+                }
+                timeline.finishDimension(frameWork)
             }
-            checkBudget()
-            val playerStates = players.map {
-                TelemetryPlayer(it.uuid.toString(), it.displayName?.string ?: it.gameProfile.name,
-                    it.level().dimension().locationId().toString(), it.x, it.y, it.z)
-            }
-            players.forEach(::rememberActor)
-            timeline.append(tick, scope, chunks, playerStates, ::checkBudget)
+            val playerStates = layers.read(layers.players) { online.mapNotNull { player ->
+                checkBudget()
+                val dimension = player.level().dimension().locationId().toString()
+                if (!scope.contains(dimension, player.x, player.z)) return@mapNotNull null
+                rememberActor(player)
+                TelemetryPlayer(player.stringUUID, player.displayName?.string ?: player.gameProfile.name,
+                    dimension, player.x, player.y, player.z)
+            } }.orEmpty()
+            timeline.finishFrame(scope, playerStates, ::checkBudget, ::checkRemainingBudget)
             lastTick = tick
         } catch (limit: TelemetryLimit) {
             timeline.stop(tick, limit.reason)
@@ -170,7 +197,7 @@ internal class ChunkTelemetryCollector(
         }
     }
 
-    fun snapshot(): ChunkTelemetry = timeline.snapshot(dimensions.toList(), TelemetryCapabilities(
+    fun snapshot(): ChunkTelemetry = timeline.snapshot(dimensions.keys.toList(), TelemetryCapabilities(
         if (layers.chunks) "updating_visible_and_pending_unload" else "not_recorded",
         if (layers.generation) "last_completed_or_persisted" else "not_recorded",
         if (layers.ticketSources) "direct_and_effective_candidates" else "not_recorded",
@@ -188,7 +215,7 @@ internal class ChunkTelemetryCollector(
     ), actors.values.toList())
 
     private fun rememberActor(player: ServerPlayer) {
-        val uuid = player.uuid.toString()
+        val uuid = player.stringUUID
         if (uuid !in actors) {
             val actor = TelemetryActor(uuid, player.gameProfile.name)
             timeline.actor(actor)
@@ -217,44 +244,43 @@ internal class ChunkTelemetryCollector(
                 minOf(area.firstZ, area.secondZ) * 16.0, (maxOf(area.firstZ, area.secondZ) + 1.0) * 16)
             is ProfileArea.Radius -> TelemetryScope("radius", area.dimension.locationId().toString(),
                 centerX = area.center.x, centerZ = area.center.z, radius = area.radius)
+            is ProfileArea.Xz -> TelemetryScope("xz", area.dimension.locationId().toString(),
+                area.rects.minOf { it.minX }.toDouble(), area.rects.maxOf { it.maxX }.toDouble(),
+                area.rects.minOf { it.minZ }.toDouble(), area.rects.maxOf { it.maxZ }.toDouble(), rects = area.rects)
         }
     }
 
     private class Watchers {
-        val tracked = Long2ObjectOpenHashMap<MutableList<String>>()
         val inView = Long2ObjectOpenHashMap<MutableList<String>>()
         val pending = Long2ObjectOpenHashMap<MutableList<String>>()
     }
 
-    private fun watchers(map: ChunkMap, players: List<ServerPlayer>, dimension: String, scope: TelemetryScope): Watchers {
+    private fun watchers(map: ChunkMap, players: List<ServerPlayer>, dimension: String, scope: TelemetryScope, bounds: ChunkBounds?): Watchers {
         val result = Watchers()
         val access = map as ChunkMapAccessor
-        for (player in players) {
-            val uuid = player.uuid.toString()
-            fun add(index: Long2ObjectOpenHashMap<MutableList<String>>, x: Int, z: Int) {
-                checkBudget()
-                if (!scope.intersectsChunk(dimension, x, z)) return
-                rememberActor(player)
-                val key = packed(x, z)
+        for (player in players.sortedBy { checkBudget(); it.stringUUID }) {
+            val uuid = player.stringUUID
+            var actorObserved = false
+            fun add(index: Long2ObjectOpenHashMap<MutableList<String>>, key: Long) {
                 val values = index[key] ?: ArrayList<String>().also { timeline.work(80); index[key] = it }
                 timeline.work(8)
                 values.add(uuid)
             }
             fun observe(x: Int, z: Int, tracked: Boolean?) {
-                add(result.inView, x, z)
-                if (tracked != false) add(result.tracked, x, z)
-                else add(result.pending, x, z)
+                if (!actorObserved) {
+                    rememberActor(player)
+                    actorObserved = true
+                }
+                val key = packed(x, z)
+                add(result.inView, key)
+                if (tracked == false) add(result.pending, key)
             }
             fun visitRange(cx: Int, cz: Int, distance: Int, inView: (Int, Int) -> Boolean, tracked: ((Int, Int) -> Boolean)? = null) {
                 // Clip the tracking rectangle before enumerating it, including players outside the selected area.
-                val lowX = scope.minX?.div(16) ?: scope.radius?.let { (scope.centerX!! - it) / 16 }
-                val highX = scope.maxX?.let { ceil(it / 16) - 1 } ?: scope.radius?.let { floor((scope.centerX!! + it) / 16) }
-                val lowZ = scope.minZ?.div(16) ?: scope.radius?.let { (scope.centerZ!! - it) / 16 }
-                val highZ = scope.maxZ?.let { ceil(it / 16) - 1 } ?: scope.radius?.let { floor((scope.centerZ!! + it) / 16) }
-                val minX = maxOf(cx.toDouble() - distance, lowX?.let(::floor) ?: Double.NEGATIVE_INFINITY).toInt()
-                val maxX = minOf(cx.toDouble() + distance, highX ?: Double.POSITIVE_INFINITY).toInt()
-                val minZ = maxOf(cz.toDouble() - distance, lowZ?.let(::floor) ?: Double.NEGATIVE_INFINITY).toInt()
-                val maxZ = minOf(cz.toDouble() + distance, highZ ?: Double.POSITIVE_INFINITY).toInt()
+                val minX = maxOf(cx - distance, bounds?.minX ?: Int.MIN_VALUE)
+                val maxX = minOf(cx + distance, bounds?.maxX ?: Int.MAX_VALUE)
+                val minZ = maxOf(cz - distance, bounds?.minZ ?: Int.MIN_VALUE)
+                val maxZ = minOf(cz + distance, bounds?.maxZ ?: Int.MAX_VALUE)
                 for (z in minZ..maxZ) for (x in minX..maxX) {
                     checkBudget()
                     if (scope.intersectsChunk(dimension, x, z) && inView(x, z)) observe(x, z, tracked?.invoke(x, z))
@@ -270,6 +296,7 @@ internal class ChunkTelemetryCollector(
             if (view is ChunkTrackingView.Positioned) visitRange(view.center.x, view.center.z, view.viewDistance + 1,
                 { x, z -> view.contains(x, z) }, { x, z -> access.`ticksight$isChunkTracked`(player, x, z) })
             else view.forEach { pos ->
+                checkBudget()
                 if (scope.intersectsChunk(dimension, pos.x, pos.z)) observe(pos.x, pos.z, access.`ticksight$isChunkTracked`(player, pos.x, pos.z))
             }
             //?}
@@ -285,13 +312,15 @@ internal class ChunkTelemetryCollector(
             timeline.work(128)
             direct.getOrPut(packed(pos.x, pos.z)) { ArrayList() }.add(id)
             val bucket = packed(Math.floorDiv(pos.x, 4), Math.floorDiv(pos.z, 4))
-            for (graph in if (channel == "both") listOf("loading", "simulation") else listOf(channel)) {
-                if (graph == "none") continue
+            fun index(graph: String) {
                 buckets.getOrPut(graph to level) { Long2ObjectOpenHashMap() }
                     .getOrPut(bucket) { ArrayList() }.add(pos to id)
             }
+            if (channel == "both") { index("loading"); index("simulation") }
+            else if (channel != "none") index(channel)
         }
         fun influences(x: Int, z: Int, loadingLevel: Int, simulationLevel: Int): List<TelemetryInfluence> {
+            if (buckets.isEmpty() || loadingLevel > ChunkLevel.MAX_LEVEL && simulationLevel > ChunkLevel.MAX_LEVEL) return emptyList()
             val result = ArrayList<TelemetryInfluence>()
             for ((kind, index) in buckets) {
                 val (channel, level) = kind
@@ -316,17 +345,17 @@ internal class ChunkTelemetryCollector(
                 }
                 // Huge/negative custom ticket levels must not turn an empty search into billions of buckets.
                 if ((maxX.toLong() - minX + 1) * (maxZ.toLong() - minZ + 1) > index.size) {
-                    for (bucket in index.long2ObjectEntrySet()) {
+                    for (bucket in index.long2ObjectEntrySet().fastIterator()) {
                         checkBudget()
-                        val pos = unpack(bucket.longKey)
-                        if (pos.x in minX..maxX && pos.z in minZ..maxZ) visit(bucket.value)
+                        if (ChunkPos.getX(bucket.longKey) in minX..maxX && ChunkPos.getZ(bucket.longKey) in minZ..maxZ) visit(bucket.value)
                     }
                 } else for (bz in minZ..maxZ) for (bx in minX..maxX) {
                     checkBudget()
                     visit(index[packed(bx, bz)].orEmpty())
                 }
             }
-            return result.sortedWith(compareBy({ it.source }, { it.computedLevel }))
+            if (result.size > 1) result.sortWith(influenceOrder)
+            return result
         }
     }
 
@@ -335,59 +364,66 @@ internal class ChunkTelemetryCollector(
         val access = level.chunkSource.chunkMap.distanceManager as DistanceManagerAccessor
         //? if >=26.1 {
         /*val storage = access.`ticksight$getTicketStorage`() as TicketStorageAccessor
-        for (entry in storage.`ticksight$getTickets`().long2ObjectEntrySet()) for (ticket in entry.value) {
-            checkBudget()
+        for (entry in storage.`ticksight$getTickets`().long2ObjectEntrySet()) {
             val pos = unpack(entry.longKey)
-            if (!scope.intersectsChunk(dimension, pos.x, pos.z,
-                    (ChunkLevel.MAX_LEVEL.toDouble() - ticket.ticketLevel).coerceAtLeast(0.0))) continue
-            val type = BuiltInRegistries.TICKET_TYPE.getKey(ticket.type)?.toString() ?: ticket.type.toString()
-            val channel = if (ticket.type.doesLoad() && ticket.type.doesSimulate()) "both"
-                else if (ticket.type.doesSimulate()) "simulation" else if (ticket.type.doesLoad()) "loading" else "none"
-            val id = timeline.source(TelemetryTicketSource(dimension, pos.x, pos.z, type, ticket.ticketLevel,
-                channel, typeId = BuiltInRegistries.TICKET_TYPE.getKey(ticket.type)?.toString(),
-                outsideScope = !scope.intersectsChunk(dimension, pos.x, pos.z)))
-            result.add(pos, id, channel, ticket.ticketLevel)
+            val outside = !scope.intersectsChunk(dimension, pos.x, pos.z)
+            for (ticket in entry.value) {
+                checkBudget()
+                if (outside && !scope.intersectsChunk(dimension, pos.x, pos.z,
+                        (ChunkLevel.MAX_LEVEL.toDouble() - ticket.ticketLevel).coerceAtLeast(0.0))) continue
+                val typeId = BuiltInRegistries.TICKET_TYPE.getKey(ticket.type)?.toString()
+                val type = typeId ?: ticket.type.toString()
+                val channel = if (ticket.type.doesLoad() && ticket.type.doesSimulate()) "both"
+                    else if (ticket.type.doesSimulate()) "simulation" else if (ticket.type.doesLoad()) "loading" else "none"
+                val id = timeline.source(TelemetryTicketSource(dimension, pos.x, pos.z, type, ticket.ticketLevel,
+                    channel, typeId = typeId,
+                    outsideScope = outside))
+                result.add(pos, id, channel, ticket.ticketLevel)
+            }
         }*/
         //?} else {
         val loading = access.`ticksight$getLoadingTickets`()
         val simulation = (access.`ticksight$getTickingTracker`() as TickingTrackerAccessor).`ticksight$getTickets`()
         for ((channel, entries) in listOf("loading" to loading, "simulation" to simulation)) {
-            for (entry in entries.long2ObjectEntrySet()) for (ticket in entry.value) {
-                checkBudget()
+            for (entry in entries.long2ObjectEntrySet()) {
                 val pos = unpack(entry.longKey)
-                if (!scope.intersectsChunk(dimension, pos.x, pos.z,
-                        (ChunkLevel.MAX_LEVEL.toDouble() - ticket.ticketLevel).coerceAtLeast(0.0))) continue
-                val rawKey = (ticket as TicketAccessor).`ticksight$getKey`()
-                // These are the loader's real private owner records, accessed through typed mixins.
-                var modId: String? = null
-                val key = when (rawKey) {
-                    is NeoForgeTicketOwnerAccessor -> {
-                        modId = rawKey.`ticksight$getModId`().toString()
-                        rawKey.`ticksight$getOwner`()
+                val outside = !scope.intersectsChunk(dimension, pos.x, pos.z)
+                for (ticket in entry.value) {
+                    checkBudget()
+                    if (outside && !scope.intersectsChunk(dimension, pos.x, pos.z,
+                            (ChunkLevel.MAX_LEVEL.toDouble() - ticket.ticketLevel).coerceAtLeast(0.0))) continue
+                    val rawKey = (ticket as TicketAccessor).`ticksight$getKey`()
+                    // These are the loader's real private owner records, accessed through typed mixins.
+                    var modId: String? = null
+                    val key = when (rawKey) {
+                        is NeoForgeTicketOwnerAccessor -> {
+                            modId = rawKey.`ticksight$getModId`().toString()
+                            rawKey.`ticksight$getOwner`()
+                        }
+                        //? if <=1.20.1 {
+                        /*is ForgeTicketOwnerAccessor -> {
+                            modId = rawKey.`ticksight$getModId`()
+                            rawKey.`ticksight$getOwner`()
+                        }*/
+                        //?}
+                        else -> rawKey
                     }
-                    //? if <=1.20.1 {
-                    /*is ForgeTicketOwnerAccessor -> {
-                        modId = rawKey.`ticksight$getModId`()
-                        rawKey.`ticksight$getOwner`()
-                    }*/
-                    //?}
-                    else -> rawKey
+                    val uuid = key as? UUID
+                    val scopedPlayer = uuid?.let(players::get)?.also(::rememberActor)
+                    val entityOwner = if (scopedPlayer == null) uuid?.let(level::getEntity) else null
+                    // A UUID key is observed provenance, never nearest-player attribution.
+                    // Referenced outside watchers/owners may disclose identity, never their position/track.
+                    val outsidePlayer = uuid != null && scopedPlayer == null && entityOwner == null
+                    val owner = scopedPlayer?.let { TelemetryTicketOwner("player", it.stringUUID, it.gameProfile.name) }
+                        ?: entityOwner?.let { TelemetryTicketOwner("entity", it.stringUUID, modId) }
+                        ?: modId?.let { TelemetryTicketOwner("mod", name = it) }
+                    val id = timeline.source(TelemetryTicketSource(dimension, pos.x, pos.z, ticket.type.toString(),
+                        ticket.ticketLevel, channel, key = if (outsidePlayer) null else key?.toString(),
+                        keyClass = rawKey?.javaClass?.name, owner = owner,
+                        outsideScope = outside,
+                        forceTicks = ChunkTelemetryPlatform.ticketForceTicks?.apply(ticket), modId = modId))
+                    result.add(pos, id, channel, ticket.ticketLevel)
                 }
-                val uuid = key as? UUID
-                val scopedPlayer = uuid?.let(players::get)?.also(::rememberActor)
-                val entityOwner = uuid?.let(level::getEntity)
-                // A UUID key is observed provenance, never nearest-player attribution.
-                // Referenced outside watchers/owners may disclose identity, never their position/track.
-                val outsidePlayer = uuid != null && scopedPlayer == null && entityOwner == null
-                val owner = scopedPlayer?.let { TelemetryTicketOwner("player", it.uuid.toString(), it.gameProfile.name) }
-                    ?: entityOwner?.let { TelemetryTicketOwner("entity", it.uuid.toString(), modId) }
-                    ?: modId?.let { TelemetryTicketOwner("mod", name = it) }
-                val id = timeline.source(TelemetryTicketSource(dimension, pos.x, pos.z, ticket.type.toString(),
-                    ticket.ticketLevel, channel, key = if (outsidePlayer) null else key?.toString(),
-                    keyClass = rawKey?.javaClass?.name, owner = owner,
-                    outsideScope = !scope.intersectsChunk(dimension, pos.x, pos.z),
-                    forceTicks = ChunkTelemetryPlatform.ticketForceTicks?.apply(ticket), modId = modId))
-                result.add(pos, id, channel, ticket.ticketLevel)
             }
         }
         //?}

@@ -32,14 +32,16 @@ internal class SettingSpec<T : Any>(
     val section: String,
     val parse: (Any) -> T,
     val display: (T) -> String = { it.toString() },
-    val commandValue: (T) -> String = display
+    val commandValue: (T) -> String = display,
+    val choices: List<String>? = null,
+    val savedMessage: String = "text.ticksight.setting_saved"
 ) {
     val name = property.name
     fun defaultCommand() = "/ticksight set $name ${commandValue(property.get(defaultSettings))}"
     fun current() = display(property.get(ServerSettings))
     fun defaultValue() = display(property.get(defaultSettings))
     fun node() = Commands.literal(name).then(Commands.argument("value", argument)
-        .suggests { _, builder -> SharedSuggestionProvider.suggest(listOf(commandValue(property.get(defaultSettings))), builder) }
+        .suggests { _, builder -> SharedSuggestionProvider.suggest(choices ?: listOf(commandValue(property.get(defaultSettings))), builder) }
         .executes { ctx -> save(ctx) })
 
     private fun save(ctx: CommandContext<CommandSourceStack>): Int = try {
@@ -50,7 +52,7 @@ internal class SettingSpec<T : Any>(
         candidate.sync()
         ServerSettings = candidate
         if (name == "allPlayersAllowed" || name == "allowedPlayers") refreshAvailability()
-        ctx.source.sendSuccess({ serverText("text.ticksight.setting_saved", name, current()) }, false)
+        ctx.source.sendSuccess({ serverText(savedMessage, name, current()) }, false)
         1
     } catch (error: IllegalArgumentException) {
         ctx.source.sendFailure(serverText("text.ticksight.setting_invalid", name, error.message ?: "Invalid value"))
@@ -61,11 +63,15 @@ internal class SettingSpec<T : Any>(
     }
 }
 
-private fun integer(property: KMutableProperty1<ServerSettingsData, Int>, min: Int, section: String) =
-    SettingSpec(property, IntegerArgumentType.integer(min), Int::class.javaObjectType, section, { it as Int })
+private fun integer(property: KMutableProperty1<ServerSettingsData, Int>, min: Int, section: String, max: Int = Int.MAX_VALUE) =
+    SettingSpec(property, IntegerArgumentType.integer(min, max), Int::class.javaObjectType, section, { it as Int })
 
 private fun samplingDelay(property: KMutableProperty1<ServerSettingsData, Double>, min: Double) =
     SettingSpec(property, DoubleArgumentType.doubleArg(min, MAX_SAMPLING_DELAY_MS), Double::class.javaObjectType, "sampling",
+        { it as Double }, { BigDecimal.valueOf(it).stripTrailingZeros().toPlainString() })
+
+private fun cacheBudget(property: KMutableProperty1<ServerSettingsData, Double>) =
+    SettingSpec(property, DoubleArgumentType.doubleArg(0.0), Double::class.javaObjectType, "agent",
         { it as Double }, { BigDecimal.valueOf(it).stripTrailingZeros().toPlainString() })
 
 private fun boolean(property: KMutableProperty1<ServerSettingsData, Boolean>, section: String) =
@@ -97,7 +103,18 @@ internal val settingSpecs = listOf(
     integer(ServerSettingsData::callTraceMaxRepeats, -1, "calls"),
     integer(ServerSettingsData::callTraceHardTickLimitMs, 1, "calls"),
     integer(ServerSettingsData::callTraceMemoryLimitMiB, 1, "calls"),
-    integer(ServerSettingsData::callTraceHeapReserveMiB, 0, "calls")
+    integer(ServerSettingsData::callTraceHeapReserveMiB, 0, "calls"),
+    integer(ServerSettingsData::agentRetransformBudgetMsPerTick, 1, "agent"),
+    integer(ServerSettingsData::agentMaxClassesPerBatch, 1, "agent", MAX_AGENT_BATCH_LIMIT),
+    integer(ServerSettingsData::agentPrepareThreads, 1, "agent", MAX_AGENT_PREPARE_THREADS),
+    integer(ServerSettingsData::agentProgressIntervalSeconds, Int.MIN_VALUE, "agent"),
+    boolean(ServerSettingsData::agentResetTickLag, "agent"),
+    SettingSpec(ServerSettingsData::agentPrepareOnStart, StringArgumentType.word(), String::class.java, "agent", { raw ->
+        requireNotNull(StartupAgentMode.fromToken(raw as String)) { "Use off, locations, calls or all." }
+    }, display = StartupAgentMode::token, choices = StartupAgentMode.entries.map(StartupAgentMode::token),
+        savedMessage = "text.ticksight.setting_saved_next_start"),
+    cacheBudget(ServerSettingsData::agentCacheMinMsPerTick),
+    cacheBudget(ServerSettingsData::agentCacheMaxMsPerTick)
 )
 
 internal fun settingsCommand() = Commands.literal("set").also { root -> settingSpecs.forEach { root.then(it.node()) } }
@@ -111,7 +128,7 @@ internal fun refreshAvailability() {
 
 internal fun configureCommand() = Commands.literal("configure").executes { ctx ->
     ctx.source.sendSuccess({ serverText("text.ticksight.configure_title").copy().withStyle(ChatFormatting.GOLD) }, false)
-    for (section in listOf("sampling", "access", "uploads", "calls")) {
+    for (section in listOf("sampling", "access", "uploads", "calls", "agent")) {
         ctx.source.sendSuccess({ serverText("text.ticksight.settings_section_$section").copy().withStyle(ChatFormatting.AQUA) }, false)
         for (setting in settingSpecs.filter { it.section == section }) {
             val hover = serverText("text.ticksight.setting_${setting.name}").copy()

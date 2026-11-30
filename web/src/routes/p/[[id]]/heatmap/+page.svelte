@@ -1,26 +1,29 @@
 <script lang="ts">
   import { onMount, tick as flush } from 'svelte';
   import { page } from '$app/stores';
+  import { goto } from '$app/navigation';
   import type { Snapshot } from '@sveltejs/kit';
   import ValueControls from '$lib/ValueControls.svelte';
-  import { readMode, readTick, type ValueMode } from '$lib/profiling';
+  import { callSourceLabel, dimensionLoad, entryValue, handlerInPeriod, handlerWindowLabel, handlerWindow, locationHandlerKey, locationHandlerLabel, locationPhaseLabel,
+    mappedHandlerEntries, readMapPeriod, readMode, readTick, shortOperation, summarizeLocationCoverage, tickOperation } from '$lib/profiling';
   import { cellKey, cellSize, loadColor, mapCell, mapSelectionRect, isRectSelected, mapIndividualUrl, mapNames, mapSizes,
-    mapTeleport, spatialIndex, selectRect, selectionEdges, scaleBar, minimumMerge, maximumMerge,
-    defaultMerge, type MapRect, type MapSource } from '$lib/heatmap';
-  import { copyTPCommand } from '$lib/utils';
+    mapTeleport, spatialIndex, mapRowQuery, viewportBuckets, selectRect, selectionEdges, scaleBar, minimumMerge, maximumMerge,
+    defaultMerge, mapTrackTarget, mapTrackCommands, mapBlockCommand, chatCommandLimit, commandForClipboard, separateCoveredAreas,
+    type CoveredChunk, type MapRect, type MapSource } from '$lib/heatmap';
+  import { copyTPCommand, copyCommand } from '$lib/utils';
   import { chunkTelemetryIndex, recordedLayers } from '$lib/chunkTelemetry';
   import { defaultLayers, layerOptions, layerStorageKey, readLayers, writeLayers, layerColor,
     mergeStorageKey, readMerge, writeMerge } from '$lib/mapLayers';
-  import type { ChunkState, ChunkTicketSource, ChunkTelemetryScope } from '$lib/types';
+  import type { ChunkState, ChunkTicketSource, ChunkTelemetryScope, LocationHandler } from '$lib/types';
   import type { LayoutData } from '../$types';
 
   export let data: LayoutData;
-  let dimension = data.entries[0]?.name ?? '';
-  let source: MapSource = 'all';
-  let mode: ValueMode = readMode($page.url.searchParams.get('mode'), data.profile.peakMode);
-  let selectedTick = readTick($page.url.searchParams.get('tick'), data.timelineTicks);
   let merge = defaultMerge;
   let scale = 32;
+  let gotoOpen = false;
+  let areaIndex = 0;
+  let areaMenu: HTMLDivElement;
+  let areaToggle: HTMLButtonElement;
   let center = { x: 0, z: 0 };
   let viewport: HTMLDivElement;
   let canvas: HTMLCanvasElement;
@@ -51,7 +54,8 @@
   let tooltip: Hover | null = null;
   let pointer: { x: number; y: number } | null = null;
   let hoverTimer: ReturnType<typeof setTimeout>;
-  let context: { rects: MapRect[]; x: number; y: number; worldX: number; worldZ: number } | null = null;
+  let context: { rects: MapRect[]; track: ReturnType<typeof mapTrackTarget>; x: number; y: number; worldX: number; worldZ: number } | null = null;
+  let blockY: number | undefined;
   let fittedDimension = '';
   let fittedProfile: LayoutData['profile'] | null = null;
   let animation = 0;
@@ -67,9 +71,44 @@
   const percent = new Intl.NumberFormat('en', { maximumFractionDigits: 2 });
 
   $: base = $page.params.id ? `/p/${$page.params.id}` : '/p';
-  $: entries = data.entries.find(group => group.name === dimension)?.entries ?? [];
+  $: locations = data.profile.locations;
+  $: hasBetween = !!locations?.betweenTicks.length;
+  $: period = hasBetween ? readMapPeriod($page.url.searchParams) : 'all';
+  $: unfilteredEntries = !locations || period === 'tick' ? data.entries : period === 'between' ? data.betweenEntries : data.getAllEntries();
+  $: handlers = (locations?.phases?.handlers ?? []).filter(handler => handlerInPeriod(handler, period));
+  $: workKey = $page.url.searchParams.get('work') ?? '';
+  $: selectedHandler = workKey ? handlers.find(handler => locationHandlerKey(handler) === workKey) : undefined;
+  $: activeEntries = workKey && locations ? mappedHandlerEntries(selectedHandler ? [selectedHandler] : [], data.profile.ticks) : unfilteredEntries;
+  $: selectedDimension = $page.url.searchParams.get('dimension');
+  $: dimension = selectedDimension && dimensions.includes(selectedDimension) ? selectedDimension
+    : data.entries[0]?.name ?? dimensions[0] ?? '';
+  $: source = readSource($page.url.searchParams.get('source'));
+  $: entries = activeEntries.find(group => group.name === dimension)?.entries ?? [];
+  $: locationWindows = locations ? period === 'all' ? [locations.ticks, locations.betweenTicks]
+    : [period === 'tick' ? locations.ticks : locations.betweenTicks] : [];
+  $: coverageTick = mode === 'tick' ? selectedTick : 0;
+  $: coverage = locations ? summarizeLocationCoverage(locationWindows, coverageTick) : null;
+  $: gains = locations?.spatialGain?.filter(row => (!coverageTick || row.tick === coverageTick)
+    && (period === 'all' || row.betweenTicks === (period === 'between')));
+  $: outsideTicker = gains?.reduce((sum, row) => ({
+    xyz: sum.xyz + row.exactOutsideOrdinaryTicksNanos,
+    chunk: sum.chunk + row.chunkOutsideOrdinaryTicksNanos
+  }), { xyz: 0, chunk: 0 });
+  $: handlerTotals = handlers.map(handler => ({ handler, totals: summarizeLocationCoverage([handler.ticks], coverageTick) }))
+    .sort((a, b) => b.totals.elapsed - a.totals.elapsed);
+  $: handlerCoverage = selectedHandler ? summarizeLocationCoverage([selectedHandler.ticks], coverageTick) : null;
+  $: knownWorlds = selectedHandler ? Object.entries(selectedHandler.worlds).map(([dimension, ticks]) =>
+    [dimension, summarizeLocationCoverage([ticks], coverageTick).world] as const).filter(([, nanos]) => nanos > 0) : [];
+  $: withinCoverage = locations && period === 'all' ? summarizeLocationCoverage([locations.ticks], coverageTick) : null;
+  $: betweenCoverage = locations && period !== 'tick'
+    ? summarizeLocationCoverage([locations.betweenTicks], coverageTick, true) : null;
+  $: contextCoverage = locations && info ? summarizeLocationCoverage(locationWindows, mode === 'average' ? 0 : info.tick) : null;
   $: telemetry = chunkTelemetryIndex(data.profile.chunkTelemetry);
-  $: dimensions = [...new Set([...data.entries.map(group => group.name), ...telemetry.dimensions])];
+  $: dimensions = [...new Set([...data.entries.map(group => group.name),
+    ...data.betweenEntries.map(group => group.name), ...telemetry.dimensions])];
+  $: dimensionTotals = dimensionLoad(activeEntries, source, mode, selectedTick);
+  $: dimensionTitle = 'Share of mapped work across dimensions for the selected period and source' +
+    (mode === 'peak' && dimensionTotals.total > 0 ? ` · shared peak tick ${dimensionTotals.tick}` : '');
   $: layerTick = mode === 'tick' ? selectedTick : stateTick;
   $: recorded = recordedLayers(data.profile.chunkTelemetry, data.diagnostics.recording?.layers);
   $: layerAvailable = { runtime: telemetry.available && recorded.runtime, generation: telemetry.available && recorded.generation,
@@ -84,6 +123,8 @@
     minZ: center.z - height / 2 / scale, maxZ: center.z + height / 2 / scale };
   $: zoneChunks = chunkLayers ? telemetry.chunksAt(dimension, layerTick, visibleWorld) : [];
   $: statePlayers = stateLayers ? telemetry.playersAt(dimension, layerTick) : [];
+  $: loadedChunks = telemetry.loadedChunks(dimension);
+  $: areas = separateCoveredAreas(loadedChunks.length ? loadedChunks : observedObjectChunks(dimension, data.entries, data.betweenEntries));
   $: layerPlayers = effectiveLayers.players ? statePlayers : [];
   $: playerNames = new Map([...(telemetry.data?.actors?.map(actor => [actor.uuid, actor.name] as const) ?? []),
     ...statePlayers.map(player => [player.uuid, player.name] as const)]);
@@ -95,7 +136,13 @@
   $: if (layersReady) writeLayers(layers);
   $: if (layersReady) writeMerge(merge);
   $: index = spatialIndex(entries, source, data.profile.ticks, data.timelineTicks);
-  $: if (!index.history && mode !== 'average' && (mode !== 'tick' || !telemetry.available)) mode = 'average';
+  $: hasAverage = !locations || data.profile.ticks > 0;
+  $: hasPeaks = !!data.timelineTicks && data.getAllEntries().some(group => group.entries.some(entry => !!entry.tickHistory?.times.length));
+  $: hasTicks = hasPeaks || telemetry.available || !!locations && data.timelineTicks > 0;
+  $: requestedMode = readMode($page.url.searchParams.get('mode'), data.profile.peakMode);
+  $: mode = hasAverage ? (requestedMode === 'peak' && !hasPeaks || requestedMode === 'tick' && !hasTicks
+    ? 'average' : requestedMode) : requestedMode === 'peak' && hasPeaks ? 'peak' : 'tick';
+  $: selectedTick = readTick($page.url.searchParams.get('tick'), data.timelineTicks);
   $: size = cellSize(scale, merge);
   $: cells = index.buckets(size, mode, selectedTick);
   $: maximum = [...cells.values()].reduce((max, cell) => Math.max(max, cell.metric.value), 0);
@@ -104,46 +151,60 @@
   $: parentMaximum = parentCells ? [...parentCells.values()].reduce((max, cell) => Math.max(max, cell.metric.value), 0) : 0;
   $: summary = selection.length ? index.summarize(selection, mode, selectedTick) : null;
   $: tooltipRects = selection.length ? selection : tooltip ? [tooltip.rect] : [];
-  $: info = tooltip ? index.summarize(tooltipRects, mode, selectedTick) : null;
+  $: info = tooltip ? summary ?? index.summarize(tooltipRects, mode, selectedTick) : null;
+  $: attributedRows = selectedHandler ? index.rowsIn : handlerRowQuery(handlers, data.profile.ticks, dimension, source);
+  $: attributedHotspots = info && tooltipRects.length ? attributedRows(tooltipRects, mode, info.tick)
+    .map(entry => ({ entry, nanos: entryValue(entry, mode === 'peak' ? 'tick' : mode, info.tick) }))
+    .filter(row => row.nanos > 0).sort((a, b) => b.nanos - a.nanos) : [];
   $: contextInfo = context ? index.summarize(context.rects, mode, selectedTick) : null;
   $: contextTick = mode === 'peak' ? contextInfo?.tick ?? selectedTick : selectedTick;
-  $: teleport = context ? mapTeleport(entries, context.worldX, context.worldZ) : null;
+  $: selectionWork = context ? namesAt(context.rects, attributedRows, mode, contextTick) : [];
+  $: exactHotspot = data.profile.locations && context ? index.rowsIn(context.rects, mode, contextTick)
+    .filter(entry => entry.locationKind !== 'chunk')
+    .reduce<(typeof entries)[number] | undefined>((best, entry) =>
+      !best || entryValue(entry, mode === 'peak' ? 'tick' : mode, contextTick) >
+        entryValue(best, mode === 'peak' ? 'tick' : mode, contextTick) ? entry : best, undefined) : undefined;
+  $: teleport = exactHotspot?.position ?? (context && !data.profile.locations ? mapTeleport(entries, context.worldX, context.worldZ) : null);
+  $: trackCommands = context ? mapTrackCommands(dimension, index, context.track, mode, selectedTick, !!locations) : [];
+  $: manualBlock = context && Number.isSafeInteger(blockY)
+    ? mapBlockCommand(dimension, context.worldX, blockY!, context.worldZ, !!data.profile.locations) : null;
   $: shownSelection = draft && drag?.select ? selectRect(selection, draft, drag.subtract) : selection;
   $: outline = selectionEdges(shownSelection);
   $: ruler = scaleBar(scale, width);
   $: origin = { x: width / 2 - center.x * scale, y: height / 2 - center.z * scale };
   $: cursor = pointer && !pinch ? cursorBlock(pointer, width, height, scale, center) : null;
   $: if (data.profile !== activeProfile) resetProfile();
-  $: if (dimensions.length && !dimensions.includes(dimension)) dimension = dimensions[0];
-  $: if (viewport && width && (dimension !== fittedDimension || data.profile !== fittedProfile)) {
-    fittedDimension = dimension; fittedProfile = data.profile; selection = []; fit();
+  $: if (width && height && (dimension !== fittedDimension || data.profile !== fittedProfile)) {
+    fittedDimension = dimension; fittedProfile = data.profile;
+    areaIndex = 0; gotoOpen = false; selection = [];
+    fit(areas[0]?.bounds);
   }
   $: if (canvas) requestPaint(width, height, scale, center, size, cells, maximum, parentSize, parentCells, parentMaximum,
     shownSelection, outline, draft, index, mode, ruler, layers, effectiveLayers, zoneChunks, layerPlayers, layerScope);
-  $: hideOnChange(dimension, source, mode, selectedTick, merge);
+  $: hideOnChange(dimension, source, period, mode, selectedTick, merge);
 
-  type MapSnapshot = { profile: string; dimension: string; source: MapSource; mode: ValueMode;
-    selectedTick: number; stateTick: number; merge: number; center: { x: number; z: number }; scale: number; selection: MapRect[] };
+  type MapSnapshot = { profile: string; dimension: string; stateTick: number; center: { x: number; z: number }; scale: number;
+    selection: MapRect[]; areaIndex?: number };
   const profileKey = () => $page.params.id ?? 'local:' + data.diagnostics.start;
   export const snapshot: Snapshot<MapSnapshot> = {
     capture: () => {
       // Store the visible camera, never the outstanding animated zoom target.
       cancelZoom(); cancelGesture();
-      return { profile: profileKey(), dimension, source, mode, selectedTick, stateTick, merge,
-        center: { ...center }, scale, selection: selection.map(rect => ({ ...rect })) };
+      return { profile: profileKey(), dimension, stateTick,
+        center: { ...center }, scale, selection: selection.map(rect => ({ ...rect })), areaIndex };
     },
     restore: (saved) => {
       if (!saved || saved.profile !== profileKey() || !dimensions.includes(saved.dimension)
         || !Number.isFinite(saved.scale) || !Number.isFinite(saved.center.x) || !Number.isFinite(saved.center.z)) return;
       cancelZoom(); cancelGesture();
       activeProfile = data.profile;
-      dimension = saved.dimension; source = saved.source; mode = saved.mode;
-      selectedTick = saved.selectedTick; merge = readMerge();
+      merge = readMerge();
       stateTick = saved.stateTick ?? Math.max(1, data.profile.chunkTelemetry?.completeThroughTick ?? data.timelineTicks); layers = readLayers();
       center = { ...saved.center }; scale = saved.scale;
+      areaIndex = saved.areaIndex ?? 0; gotoOpen = false;
       selection = saved.selection.map(rect => ({ ...rect }));
       // The first ResizeObserver notification must not replace a restored camera with Fit.
-      autoFit = false; fittedProfile = data.profile; fittedDimension = dimension;
+      autoFit = false; fittedProfile = data.profile; fittedDimension = saved.dimension;
       context = null; optionsOpen = false; layersOpen = false;
     }
   };
@@ -151,16 +212,63 @@
   function resetProfile() {
     activeProfile = data.profile;
     cancelGesture(); cancelZoom();
-    dimension = data.entries[0]?.name ?? ''; source = 'all';
-    mode = readMode($page.url.searchParams.get('mode'), data.profile.peakMode);
-    selectedTick = readTick($page.url.searchParams.get('tick'), data.timelineTicks);
     stateTick = Math.max(1, data.profile.chunkTelemetry?.completeThroughTick ?? data.timelineTicks); layersOpen = false;
     merge = readMerge(); selection = []; autoFit = true; fittedProfile = null;
+  }
+
+  function readSource(value: string | null): MapSource {
+    return value === 'blocks' || value === 'entities' ? value : 'all';
+  }
+
+  function setMapQuery(values: Record<string, string>) {
+    const url = new URL($page.url);
+    if ('period' in values) {
+      url.searchParams.delete('between');
+      url.searchParams.delete('work');
+    }
+    for (const [key, value] of Object.entries(values)) {
+      if (value) url.searchParams.set(key, value);
+      else url.searchParams.delete(key);
+    }
+    if (url.href !== $page.url.href) void goto(url, { keepFocus: true, noScroll: true });
+  }
+
+  function handlerRowQuery(handlers: LocationHandler[], ticks: number, dimension: string, source: MapSource): ReturnType<typeof mapRowQuery> {
+    let query: ReturnType<typeof mapRowQuery>;
+    return (rects, mode, tick) => {
+      query ??= mapRowQuery(mappedHandlerEntries(handlers, ticks, dimension)[0]?.entries ?? [], source);
+      return query(rects, mode, tick);
+    };
+  }
+
+  function namesAt(rects: MapRect[], attributed: ReturnType<typeof mapRowQuery>, valueMode: typeof mode, tick: number) {
+    const rows = new Map<string, { title: string; nanos: number }>();
+    for (const entry of attributed(rects, valueMode, tick)) {
+      const key = entry.locationWorkKey;
+      if (!key) continue;
+      const nanos = entryValue(entry, valueMode === 'peak' ? 'tick' : valueMode, tick);
+      if (nanos <= 0) continue;
+      const current = rows.get(key);
+      if (current) current.nanos += nanos;
+      else rows.set(key, { title: entry.locationHandler ?? locationPhaseLabel(entry.locationPhase ?? 'recorded work'), nanos });
+    }
+    return [...rows].sort((a, b) => b[1].nanos - a[1].nanos);
+  }
+
+  function* observedObjectChunks(name: string, ...groups: LayoutData['entries'][]): Iterable<CoveredChunk> {
+    for (const window of groups) for (const { position } of window.find(group => group.name === name)?.entries ?? [])
+      yield { x: Math.floor(position.x / 16), z: Math.floor(position.z / 16) };
   }
 
   const formatTime = (value: number) => value >= 1_000_000
     ? `${number.format(value / 1_000_000)} ms` : `${number.format(value / 1_000)} µs`;
   const metricLabel = (value: number) => `${formatTime(value)}${mode === 'average' ? '/t' : ''}`;
+  const callerMillis = new Intl.NumberFormat('en', { maximumSignificantDigits: 4 });
+  const callerMetric = (value: number) => `${callerMillis.format(value / 1_000_000)} ms${mode === 'average' ? '/t' : ''}`;
+  const dimensionShare = (value: number | undefined, total: number) =>
+    value !== undefined && total > 0 ? `${percent.format(value * 100 / total)}%` : '—';
+  const coveragePart = (value: number, elapsed: number) => `${formatTime(value)} / ${formatTime(elapsed)}` +
+    (elapsed > 0 ? ` (${percent.format(value * 100 / elapsed)}%)` : '');
   const scopeName = () => source === 'blocks' ? 'Blocks' : source === 'entities' ? 'Entities' : 'All objects';
   const rectLabel = (rect: MapRect) => `X ${rect.minX}…${rect.maxX - 1}, Z ${rect.minZ}…${rect.maxZ - 1}`;
 
@@ -206,9 +314,10 @@
   });
 
   function windowClick(event: MouseEvent) {
-    context = null;
+    if (!menu?.contains(event.target as Node)) context = null;
     if (compact && optionsMenu && !optionsMenu.contains(event.target as Node)) optionsOpen = false;
     if (layersMenu && !layersMenu.contains(event.target as Node)) layersOpen = false;
+    if (areaMenu && !areaMenu.contains(event.target as Node)) gotoOpen = false;
   }
   function positionLayers() {
     if (!layersOpen || !layersMenu) return;
@@ -242,22 +351,19 @@
   function world(x: number, y: number) {
     return { x: center.x + (x - width / 2) / scale, z: center.z + (y - height / 2) / scale };
   }
-  function fit() {
+  function fit(bounds = areas[areaIndex]?.bounds ?? areas[0]?.bounds) {
     cancelZoom(); cancelGesture();
     autoFit = true;
-    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-    for (const entry of entries) {
-      minX = Math.min(minX, entry.position.x); maxX = Math.max(maxX, entry.position.x + 1);
-      minZ = Math.min(minZ, entry.position.z); maxZ = Math.max(maxZ, entry.position.z + 1);
-    }
-    const layerBounds = telemetry.bounds(dimension);
-    if (layerBounds && (!entries.length || stateLayers)) {
-      minX = Math.min(minX, layerBounds.minX); maxX = Math.max(maxX, layerBounds.maxX);
-      minZ = Math.min(minZ, layerBounds.minZ); maxZ = Math.max(maxZ, layerBounds.maxZ);
-    }
-    center = Number.isFinite(minX) ? { x: (minX + maxX) / 2, z: (minZ + maxZ) / 2 } : { x: 0, z: 0 };
-    scale = Number.isFinite(minX) ? Math.max(.001, Math.min(64, width / (maxX - minX + 8), height / (maxZ - minZ + 8))) : 16;
+    center = bounds ? { x: (bounds.minX + bounds.maxX) / 2, z: (bounds.minZ + bounds.maxZ) / 2 } : { x: 0, z: 0 };
+    scale = bounds ? Math.max(.001, Math.min(64, width / (bounds.maxX - bounds.minX + 8),
+      height / (bounds.maxZ - bounds.minZ + 8))) : 16;
     hideHover(); context = null;
+  }
+  function goToArea(index: number) {
+    areaIndex = index;
+    fit();
+    gotoOpen = false;
+    areaToggle?.focus();
   }
   function zoom(factor: number, x = width / 2, y = height / 2) {
     clearLongPress();
@@ -427,9 +533,17 @@
     cancelZoom(); cancelGesture();
     touchMenuClick = touch;
     const p = point({ clientX, clientY }), w = world(p.x, p.y);
+    blockY = undefined;
     context = { rects: selection.length ? [...selection] : [mapCell(w.x, w.z, size)],
+      track: mapTrackTarget(selection, w.x, w.z, size),
       x: Math.min(clientX, window.innerWidth - 240), y: Math.min(clientY, window.innerHeight - 160), worldX: w.x, worldZ: w.z };
     await flush(); menu?.querySelector<HTMLAnchorElement>('a')?.focus();
+  }
+  function copyTrackingCommand(command: string) {
+    copyCommand(commandForClipboard(command)); context = null;
+  }
+  function trackingTitle(command: string) {
+    return command.length > chatCommandLimit ? `Too long for Minecraft chat (${command.length}/${chatCommandLimit}). Paste in the server console.` : command;
   }
   function keydown(event: KeyboardEvent) {
     if (event.key === 'Escape') { context = null; cancelGesture(); return; }
@@ -478,6 +592,12 @@
   }
   function clipScope(ctx: CanvasRenderingContext2D, scope: ChunkTelemetryScope | null, left: number, top: number) {
     if (!scope) return;
+    if (scope.rects) {
+      ctx.beginPath();
+      for (const rect of scope.rects) ctx.rect((rect.minX - left) * scale, (rect.minZ - top) * scale,
+        (rect.maxX - rect.minX) * scale, (rect.maxZ - rect.minZ) * scale);
+      ctx.clip();
+    }
     if (scope.minX !== undefined && scope.maxX !== undefined && scope.minZ !== undefined && scope.maxZ !== undefined) {
       ctx.beginPath(); ctx.rect((scope.minX - left) * scale, (scope.minZ - top) * scale,
         (scope.maxX - scope.minX) * scale, (scope.maxZ - scope.minZ) * scale); ctx.clip();
@@ -494,6 +614,13 @@
       if (layerScope.kind === 'radius' && layerScope.centerX !== undefined && layerScope.centerZ !== undefined && layerScope.radius !== undefined) {
         ctx.beginPath(); ctx.arc((layerScope.centerX - left) * scale, (layerScope.centerZ - top) * scale,
           layerScope.radius * scale, 0, Math.PI * 2); ctx.stroke();
+      } else if (layerScope.rects) {
+        ctx.beginPath();
+        for (const edge of selectionEdges(layerScope.rects)) {
+          ctx.moveTo((edge.x1 - left) * scale, (edge.z1 - top) * scale);
+          ctx.lineTo((edge.x2 - left) * scale, (edge.z2 - top) * scale);
+        }
+        ctx.stroke();
       } else if (layerScope.minX !== undefined && layerScope.maxX !== undefined && layerScope.minZ !== undefined && layerScope.maxZ !== undefined)
         ctx.strokeRect((layerScope.minX - left) * scale, (layerScope.minZ - top) * scale,
           (layerScope.maxX - layerScope.minX) * scale, (layerScope.maxZ - layerScope.minZ) * scale);
@@ -584,8 +711,11 @@
     const dpr = window.devicePixelRatio || 1;
     // Keep raster resizing local; assigning properties on the Svelte-bound canvas would requeue paint.
     const surface = canvas;
-    surface.width = Math.ceil(width * dpr); surface.height = Math.ceil(height * dpr);
+    if (surface.width !== Math.ceil(width * dpr)) surface.width = Math.ceil(width * dpr);
+    if (surface.height !== Math.ceil(height * dpr)) surface.height = Math.ceil(height * dpr);
     const ctx = surface.getContext('2d')!;
+    ctx.save();
+    ctx.clearRect(0, 0, surface.width, surface.height);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = '#17191a'; ctx.fillRect(0, 0, width, height);
     const left = center.x - width / 2 / scale, top = center.z - height / 2 / scale;
@@ -596,7 +726,7 @@
     if (parentSize !== undefined && parentCells) {
       ctx.globalAlpha = .10;
       const parentStep = parentSize * scale;
-      for (const cell of parentCells.values()) {
+      for (const cell of viewportBuckets(parentCells, parentSize, visibleWorld)) {
         const px = (cell.rect.minX - left) * scale, py = (cell.rect.minZ - top) * scale;
         if (px + parentStep < 0 || py + parentStep < 0 || px > width || py > height) continue;
         ctx.fillStyle = loadColor(parentMaximum > 0 ? cell.metric.value / parentMaximum : 0);
@@ -606,7 +736,7 @@
     ctx.globalAlpha = 1; ctx.strokeStyle = '#17191a';
     // Below 4px the minor grid would obscure the heat; the parent grid remains visible.
     if (step >= 4) gridLines(ctx, size, left, top, 1, dpr);
-    for (const cell of cells.values()) {
+    for (const cell of viewportBuckets(cells, size, visibleWorld)) {
       const px = (cell.rect.minX - left) * scale, py = (cell.rect.minZ - top) * scale;
       if (px + step < 0 || py + step < 0 || px > width || py > height) continue;
       ctx.globalAlpha = cell.coverage >= 1 ? .9 : .58;
@@ -664,12 +794,16 @@
     ctx.fillText(`${number.format(ruler.blocks)} blocks`, rulerX + ruler.pixels / 2, rulerY - 10);
     ctx.textAlign = 'left';
     if (layers.axes) ctx.fillText('N ↑', width - 36, 18);
+    ctx.restore();
   }
 </script>
 
 <svelte:window on:click={windowClick} on:click|capture={consumeTouchMenuClick} on:pointerdown|capture={() => touchMenuClick = false}
   on:resize={positionLayers} on:scroll={positionLayers}
-  on:keydown={(event) => { if (event.key === 'Escape') { context = null; optionsOpen = false; layersOpen = false; hideHover(); } }} />
+  on:keydown={(event) => { if (event.key === 'Escape') {
+    context = null; optionsOpen = false; layersOpen = false; hideHover();
+    if (gotoOpen) { gotoOpen = false; areaToggle?.focus(); }
+  } }} />
 
 <div class="heatmap-page">
   <div class="map-controls">
@@ -677,10 +811,12 @@
       <button type="button" class="options-toggle" aria-label="Map options" aria-controls="heatmap-options" aria-expanded={optionsOpen}
         on:click={() => optionsOpen = !optionsOpen}>Options</button>
       <div id="heatmap-options" class="options-fields" class:closed={compact && !optionsOpen}>
-        <label class="map-label dimension-option">Dimension <select bind:value={dimension} class="map-input">
-          {#each dimensions as name}<option value={name}>{name}</option>{/each}
+        <label class="map-label dimension-option" title={dimensionTitle}>Dimension <select value={dimension} class="map-input"
+          on:change={(event) => setMapQuery({ dimension: event.currentTarget.value })}>
+          {#each dimensions as name}<option value={name}>{name} · {dimensionShare(dimensionTotals.values.get(name), dimensionTotals.total)}</option>{/each}
         </select></label>
-        <label class="map-label source-option">Source <select bind:value={source} class="map-input">
+        <label class="map-label source-option">Source <select value={source} class="map-input"
+          on:change={(event) => setMapQuery({ source: event.currentTarget.value })}>
           <option value="blocks">Blocks</option><option value="entities">Entities</option><option value="all">All</option>
         </select></label>
         <label class="map-label merge-option" title="Cell width in pixels before the next merge level">Merge
@@ -737,15 +873,75 @@
       </div>
       {/if}
     </div>
+    {#if hasBetween}
+      <label class="map-label">Period <select value={period} class="map-input"
+        on:change={(event) => setMapQuery({ period: event.currentTarget.value })}>
+        <option value="all">All work</option>
+        <option value="tick">In server ticks</option>
+        <option value="between">Between-tick tasks</option>
+      </select></label>
+    {/if}
+    {#if handlers.length}
+      <label class="map-label">Work <select value={selectedHandler ? workKey : ''} class="map-input max-w-72"
+        on:change={(event) => setMapQuery({ work: event.currentTarget.value })}>
+        <option value="">All mapped work</option>
+        {#each handlerTotals as { handler }}
+          <option value={locationHandlerKey(handler)}>{locationHandlerLabel(handler)}{handler.name ? ` · ${locationPhaseLabel(handler.phase)}` : ''}{period === 'all' ? ` · ${handlerWindowLabel(handler)}` : ''}</option>
+        {/each}
+      </select></label>
+    {/if}
     <div class="map-values"><ValueControls {mode} tick={selectedTick} lastTick={Math.max(1, data.timelineTicks)} tickStarts={data.profile.tickStarts}
-      hasPeaks={index.history} hasTicks={index.history || telemetry.available}
-      on:change={(event) => { mode = event.detail.mode; selectedTick = event.detail.tick; }} /></div>
+      {hasAverage} {hasTicks} {hasPeaks}
+      on:change={(event) => setMapQuery({ mode: event.detail.mode, tick: String(event.detail.tick) })} /></div>
     {#if selection.length}<button class="map-button map-clear" on:click={clearSelection}>Clear selection</button>{/if}
   </div>
+  {#if selectedHandler && handlerCoverage}
+    <details class="text-xs text-neutral-300" open={handlerCoverage.mapped === 0}>
+      <summary>Recorded work · {formatTime(handlerCoverage.elapsed)}</summary>
+      <p>Mapped {coveragePart(handlerCoverage.mapped, handlerCoverage.elapsed)}{handlerCoverage.caller ? ` · Call source ${formatTime(handlerCoverage.caller)}` : ''}</p>
+      <p>Target · XYZ {formatTime(handlerCoverage.exact)} · Chunk {formatTime(handlerCoverage.chunk)} · Dimension only {formatTime(handlerCoverage.world)}
+        · Unknown {formatTime(handlerCoverage.unknown)}{handlerCoverage.outside ? ` · Outside selection ${formatTime(handlerCoverage.outside)}` : ''}</p>
+      {#each knownWorlds as [world, nanos]}<p>{world} · {formatTime(nanos)}</p>{/each}
+      {#if handlerCoverage.partial}<p>Includes partial recording.</p>{/if}
+      {#if selectedHandler.dispatchRoot}<p class="break-all">Dispatched by {selectedHandler.dispatchRoot}</p>{/if}
+      {#if selectedHandler.name && !selectedHandler.resolved}<p>Delegate method unavailable.</p>{/if}
+      {#if selectedHandler.sample.length}
+        <div class="max-h-28 overflow-auto">
+          {#each selectedHandler.sample as frame}<p class="break-all font-mono">{frame}</p>{/each}
+        </div>
+      {/if}
+    </details>
+  {:else if handlerTotals.some(({totals}) => totals.unmapped > 0)}
+    <details class="text-xs text-neutral-300">
+      <summary>Work without a map position</summary>
+      <div class="max-h-40 overflow-auto">
+        {#each handlerTotals.filter(({totals}) => totals.unmapped > 0).sort((a,b) => b.totals.unmapped - a.totals.unmapped) as { handler, totals }}
+          <p><button type="button" class="text-blue-300 text-left" on:click={() => setMapQuery({ work: locationHandlerKey(handler) })}>
+            {locationHandlerLabel(handler)}</button> · {formatTime(totals.unmapped)}</p>
+        {/each}
+      </div>
+    </details>
+  {/if}
   <div class="flex flex-wrap items-center gap-2 text-sm">
     <button class="map-button" aria-label="Zoom in" on:click={() => zoom(1.7)}>+</button>
     <button class="map-button" aria-label="Zoom out" on:click={() => zoom(1 / 1.7)}>−</button>
-    <button class="map-button" on:click={fit}>Fit</button>
+    <button class="map-button" on:click={() => fit()}>Fit</button>
+    {#if areas.length >= 2}
+      <div bind:this={areaMenu} class="relative">
+        <button bind:this={areaToggle} type="button" class="map-button" aria-expanded={gotoOpen}
+          aria-controls="heatmap-areas" on:click={() => gotoOpen = !gotoOpen}>Go To</button>
+        {#if gotoOpen}
+        <div id="heatmap-areas" role="group" aria-label="Map areas"
+          class="absolute left-0 top-full z-30 mt-1 max-h-64 w-max max-w-[min(24rem,calc(100vw-9rem))] overflow-auto rounded border border-neutral-700 bg-neutral-900 p-1 shadow-xl">
+          {#each areas as area, i}
+            <button class="menu-action" aria-current={i === areaIndex ? 'true' : undefined} on:click={() => goToArea(i)}>
+              Area {i + 1} · {rectLabel(area.bounds)}
+            </button>
+          {/each}
+        </div>
+        {/if}
+      </div>
+    {/if}
     {#if origin.x < 0 || origin.x > width || origin.y < 0 || origin.y > height}
     <button class="map-button" aria-label="Go to world origin" title="World origin"
       on:click={() => { autoFit = false; cancelZoom(); center = { x: 0, z: 0 }; hideHover(); context = null; }}>
@@ -762,6 +958,59 @@
     <span class="text-xs text-neutral-400">0 — {metricLabel(maximum)}</span>
     {#if stateLayers && telemetry.available}<span class="text-xs text-neutral-400">State tick {layerTick}{!layerStatus.available ? ' · unavailable' : ''}</span>{/if}
   </div>
+  {#key data.profile}
+    {#if coverage}
+      <details class="text-xs text-neutral-300">
+        <summary>Recording details</summary>
+        <div class="max-h-20 overflow-y-auto sm:max-h-[min(10rem,25dvh)]">
+          {#if coverage.count}
+            {#if period !== 'between'}
+              <p>{period === 'all' ? 'Server ticks + between-tick tasks' : 'Server ticks'}{locations?.scoped ? ' · scoped' : ''}
+                · Mapped {coveragePart(coverage.mapped, coverage.elapsed)}
+                {#if coverage.caller} · Call source {formatTime(coverage.caller)}{/if}
+                {#if withinCoverage}
+                  · server {formatTime(withinCoverage.elapsed)} + tasks {formatTime(coverage.elapsed - withinCoverage.elapsed)}
+                {/if}
+                {#if coverage.partial} · includes partial work{/if}
+              </p>
+            {/if}
+            {#if period === 'between'}<p>Mapped {coveragePart(coverage.mapped, coverage.elapsed)}{coverage.caller ? ` · Call source ${formatTime(coverage.caller)}` : ''}</p>{/if}
+            <p>Target · XYZ {formatTime(coverage.exact)} · chunk only {formatTime(coverage.chunk)} · world {formatTime(coverage.world)}
+              · {locations?.scoped ? 'unresolved location or scope' : 'unknown location'} {formatTime(coverage.unknown)}
+              {#if coverage.outside} · outside scope {formatTime(coverage.outside)}{/if}
+            </p>
+          {:else}
+            <p>No measured {period === 'between' ? 'between-tick tasks' : period === 'tick' ? 'server ticks' : 'work'} in this view.</p>
+          {/if}
+          {#if gains?.length && outsideTicker}
+            <p>Outside entity and block-entity ticks · XYZ {formatTime(outsideTicker.xyz)} · chunk only {formatTime(outsideTicker.chunk)}</p>
+          {/if}
+          {#if locations?.cutoff}<p>Recording cut short · {locations.cutoff.replaceAll('_', ' ')}</p>{/if}
+          {#if locations?.lateClasses?.deferred && (locations.lateClasses.observed || locations.lateClasses.pendingAtStart || locations.lateClasses.overflow)}
+            <p>Some late-loaded classes were deferred until the next preparation.</p>
+          {/if}
+          {#if locations?.phases?.handlerOverflow}<p>Some handler names were omitted at the identity limit.</p>{/if}
+          {#if period !== 'all' && locations?.phases?.handlers.some(handler => handlerWindow(handler) === undefined)}
+            <p>Handlers with an unknown period appear under All work.</p>
+          {/if}
+          {#if locations && !locations.phases}<p>Handler details were not recorded.</p>
+          {:else if locations?.phases && !handlers.length && coverage.count}<p>No handler details for this period.</p>{/if}
+          {#if betweenCoverage && (betweenCoverage.count || betweenCoverage.partial)}
+            <p>Between-tick tasks{locations?.scoped ? ' · scoped' : ''} · complete buckets
+              {#if betweenCoverage.elapsed > 0}
+                · Mapped {coveragePart(betweenCoverage.mapped, betweenCoverage.elapsed)}
+                · Target XYZ {formatTime(betweenCoverage.exact)}{betweenCoverage.caller ? ` · Call source ${formatTime(betweenCoverage.caller)}` : ''}
+                · {betweenCoverage.count} {betweenCoverage.count === 1 ? 'tick' : 'ticks'} with task work
+              {:else}
+                · no complete task time measured
+              {/if}
+              {#if betweenCoverage.partial} · excluded {betweenCoverage.partial} partial {betweenCoverage.partial === 1 ? 'bucket' : 'buckets'}{/if}
+            </p>
+          {/if}
+        </div>
+      </details>
+    {/if}
+  {/key}
   <div bind:this={viewport} class="map-viewport" role="grid" tabindex="0" aria-label="Top-down heatmap" aria-rowcount="-1" aria-colcount="-1"
     aria-describedby="map-help" on:pointerdown={pointerdown} on:pointermove={pointermove} on:pointerup={pointerup}
     on:pointercancel={cancelGesture} on:lostpointercapture={lostCapture} on:pointerleave={pointerleave}
@@ -783,15 +1032,29 @@
     {#each tooltipRects.slice(0, 4) as rect}<p>{rectLabel(rect)}</p>{/each}
     {#if tooltipRects.length > 4}<p>+ {tooltipRects.length - 4} rectangles</p>{/if}
     <p class="mt-2 font-semibold">{mode === 'average' ? 'Average' : mode === 'peak' ? 'Peak' : 'Tick'} {metricLabel(info.value)}{mode !== 'average' ? ` · tick ${info.tick}` : ''}</p>
-    <p>{percent.format(info.percent)}% of {scopeName()} measured object time</p>
+    <p>{percent.format(info.percent)}% of {scopeName()} {data.profile.locations ? 'mapped time' : 'measured object time'}{info.callerValue ? ` · Call source ${callerMetric(info.callerValue)}` : ''}</p>
+    {#if contextCoverage?.elapsed}
+      <p>{percent.format(info.value * (mode === 'average' ? data.profile.ticks : 1) * 100 / contextCoverage.elapsed)}% of measured
+        {period === 'all' ? ' tick + between-task' : period === 'between' ? ' between-task' : ' server-tick'} time{contextCoverage.partial ? ' · partial' : ''}</p>
+    {/if}
     <p class="text-neutral-400">Denominator: {metricLabel(info.denominator)} · {dimension}{mode !== 'average' ? ` · tick ${info.tick}` : ''}</p>
     <p class="mt-2">{info.objects} entries · {info.blocks} blocks · {info.entities} entities · {info.columns} XZ columns</p>
     <p>{info.recordedTicks === undefined ? '' : `${info.recordedTicks} ticks · `}{info.recordedCalls} recorded object calls</p>
     {#if info.minY !== undefined}<p>Recorded Y: {info.minY}…{info.maxY}</p>{/if}
     <p>Ticked chunks: {info.coveredChunks}/{info.totalChunks} ({percent.format(info.coverage * 100)}%) · {info.coverage >= 1 ? 'Full' : info.coverage > 0 ? 'Partial' : 'None'}</p>
     <p class="text-neutral-400">{mode === 'average' ? 'During recording' : `Tick ${info.tick}`} · Both sources</p>
-    {#each info.hottest as item}<p class="mt-1 break-all text-neutral-300">{item.type} · Y {item.y} · {metricLabel(item.value)}</p>{/each}
-    <p class="mt-1 text-neutral-400">Positions saved in the report. Blocks include block entities, scheduled blocks and fluids.</p>
+    {#each info.hottest as { entry, value }}
+      {@const kind = !locations && tickOperation(entry.locationKind)}
+      {@const role = callSourceLabel(entry)}
+      <p class="mt-1 break-all text-neutral-300">{role ? `${role} · ` : ''}{entry.type}{kind ? ` · ${kind}` : ''}{role ? ` · (${entry.position.x}, ${entry.position.y}, ${entry.position.z})` : entry.locationKind === 'chunk' ? '' : ` · Y ${entry.position.y}`} · {role ? callerMetric(value) : metricLabel(value)}</p>
+    {/each}
+    {#each attributedHotspots.slice(0, 3) as { entry, nanos }}
+      {@const role = callSourceLabel(entry)}
+      <p class="mt-1 break-all text-neutral-300">{role ? `${role} · ` : ''}{shortOperation(entry.locationOperation ?? entry.type)}
+        {entry.locationHandler ? ` · ${shortOperation(entry.locationHandler)}` : ''} · {metricLabel(nanos)}</p>
+    {/each}
+    {#if attributedHotspots.length > 3}<p>+{attributedHotspots.length - 3} recorded operations · open map actions</p>{/if}
+    {#if !data.profile.locations}<p class="mt-1 text-neutral-400">Positions saved in the report. Blocks include block entities, scheduled blocks and fluids.</p>{/if}
     {#if hoveredChunk && cursor}
       <div class="mt-2 border-t border-neutral-700 pt-2">
         <strong>Chunk {Math.floor(cursor.x / 16)}, {Math.floor(cursor.z / 16)} · state tick {layerTick}</strong>
@@ -838,9 +1101,47 @@
 {/if}
 
 {#if context && contextInfo}
-  <div bind:this={menu} role="menu" aria-label="Map actions" class="map-menu" style:left={`${Math.max(4, context.x)}px`} style:top={`${Math.max(4, context.y)}px`}>
-    <a role="menuitem" class="menu-action" href={mapIndividualUrl(base, dimension, source, context.rects, mode === 'peak' ? 'tick' : mode, contextTick)}>Open Individual</a>
-    {#if teleport}<button role="menuitem" class="menu-action" title={teleport.y === '~' ? 'Keep your Y; no unique recorded height at the clicked column' : `Recorded Y ${teleport.y}`}
+  <div bind:this={menu} role="menu" aria-label="Map actions" class="map-menu" style:left={`${Math.max(4, context.x)}px`} style:top={`${Math.max(4, context.y)}px`}
+    style:max-height={`calc(100vh - ${Math.max(4, context.y) + 4}px)`}>
+    <a role="menuitem" class="menu-action" href={mapIndividualUrl(base, dimension, source, context.rects, mode === 'peak' ? 'tick' : mode, contextTick,
+      locations ? period : undefined, selectedHandler ? workKey : undefined)}>Open Individual</a>
+    <a role="menuitem" class="menu-action" href={mapIndividualUrl(`${base}/aggregated`, dimension, source, context.rects,
+      mode === 'peak' ? 'tick' : mode, contextTick, locations ? period : undefined, selectedHandler ? workKey : undefined)}>Open in Aggregate</a>
+    {#if selectionWork.length && !selectedHandler}
+      <details>
+        <summary class="menu-action">Recorded work</summary>
+        <a role="menuitem" class="menu-action" href={mapIndividualUrl(base, dimension, source, context.rects,
+          mode === 'peak' ? 'tick' : mode, contextTick, period, '*')}>All operations at selection</a>
+        {#each selectionWork as [key, { title, nanos }]}
+          <a role="menuitem" class="menu-action break-all" {title} href={mapIndividualUrl(base, dimension, source, context.rects,
+            mode === 'peak' ? 'tick' : mode, contextTick, period, key)}>{shortOperation(title)} · {metricLabel(nanos)}</a>
+        {/each}
+      </details>
+    {/if}
+    {#if trackCommands.length > 1}
+      <details>
+        <summary class="menu-action">Copy profiling command</summary>
+        {#each trackCommands as choice}
+          <button role="menuitem" class="menu-action" title={trackingTitle(choice.command)}
+            on:click={() => copyTrackingCommand(choice.command)}>{choice.label}</button>
+        {/each}
+      </details>
+    {:else if trackCommands.length === 1}
+      <button role="menuitem" class="menu-action" title={trackingTitle(trackCommands[0].command)}
+        on:click={() => copyTrackingCommand(trackCommands[0].command)}>{trackCommands[0].command.length > chatCommandLimit
+          ? 'Copy command for server console' : trackCommands[0].label}</button>
+      {#if trackCommands[0].label === 'Copy column command'}
+        <details>
+          <summary class="menu-action">Track block…</summary>
+          <form class="flex flex-wrap items-center gap-2 px-3 py-2" on:submit|preventDefault={() => { if (manualBlock) copyTrackingCommand(manualBlock); }}>
+            <label class="flex items-center gap-2">Y <input aria-label="Block Y" class="w-24 rounded border border-neutral-600 bg-neutral-900 px-2 py-1"
+              type="number" step="1" min="-2147483648" max="2147483647" required bind:value={blockY} /></label>
+            <button class="menu-action" disabled={!manualBlock}>Copy command</button>
+          </form>
+        </details>
+      {/if}
+    {/if}
+    {#if teleport}<button role="menuitem" class="menu-action" title={teleport.y === '~' ? 'Keep your Y; no unique recorded height at the clicked column' : `${exactHotspot?.locationAttribution === 'caller' ? 'Call source' : 'Recorded'} Y ${teleport.y}`}
       on:click={() => { copyTPCommand(dimension, teleport); context = null; }}>Copy teleport command</button>{/if}
     <button role="menuitem" class="menu-action" disabled={!selection.length} on:click={clearSelection}>Clear selection</button>
   </div>
@@ -872,6 +1173,6 @@
   .map-viewport:active { cursor: grabbing; }
   .map-viewport:focus-visible { @apply outline outline-2 outline-offset-1 outline-neutral-300; }
   .map-tooltip { @apply pointer-events-none fixed z-40 w-80 max-w-[calc(100vw-1rem)] rounded-lg border border-neutral-600 bg-neutral-950/95 p-3 text-xs leading-relaxed text-neutral-100 shadow-xl; }
-  .map-menu { @apply fixed z-50 min-w-56 rounded-lg border border-neutral-600 bg-neutral-950 p-1 text-sm shadow-xl; }
+  .map-menu { @apply fixed z-50 min-w-56 max-w-[calc(100vw-0.5rem)] overflow-y-auto rounded-lg border border-neutral-600 bg-neutral-950 p-1 text-sm shadow-xl; }
   .menu-action { @apply block w-full rounded px-3 py-2 text-left enabled:hover:bg-neutral-700 hover:bg-neutral-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-neutral-300 disabled:opacity-40; }
 </style>

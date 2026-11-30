@@ -5,8 +5,9 @@
 A fork of [tasgon's Observable](https://github.com/tasgon/observable), TickSight
 profiles loaded block entities and entities so server owners can find which
 objects consume tick time and where. Results include average or per-tick peak
-times, with a world overlay and browser viewer. Optional stack sampling and
-exact method-call counts provide more detail.
+times, with a world overlay and browser viewer. Use stack sampling to see where
+an object spends time, exact call counts to inspect a method tree, or the
+Locations heatmap to find expensive work in the world.
 
 ## Minecraft versions and loaders
 
@@ -27,12 +28,13 @@ TickSight and the original Observable **should not** be installed together.
 
 ## Install and view a profile
 
-From the repository root, run `./gradlew collectJars` on macOS/Linux or
-`.\gradlew.bat collectJars` in Windows PowerShell. The task collects
-version- and loader-specific JARs in `build/libs/`.
 Install the TickSight JAR for your Minecraft version and loader, plus its required
-dependencies, in the server's `mods/` directory. For the in-world overlay, install
-the matching TickSight client build and its dependencies as well.
+dependencies, in the server's `mods/` directory. To see the in-world overlay,
+install the matching client build and dependencies as well.
+
+To build from source, run `./gradlew collectJars` on macOS/Linux or
+`.\gradlew.bat collectJars` in PowerShell from the repository root.
+The JARs are written to `build/libs/`.
 
 As a level 4 operator, run a short profile in chat:
 
@@ -43,28 +45,27 @@ As a level 4 operator, run a short profile in chat:
 This records tick times for all loaded ticking objects across dimensions for three
 seconds and initially shows averages. When an upload succeeds, the initiator and
 online operators receive a clickable report link. Open it in the browser viewer
-to inspect the results. Server commands also work from an unmodified client; the
-client mod is only needed for the in-world overlay.
+to inspect the results. Server commands also work from an unmodified client.
+For a map of expensive handlers and their coordinates, see [Locations](#locations).
 
 ## Profiling
-
-The canonical command is:
 
 ```text
 /ticksight run <duration> [modifiers...]
 ```
 
-Use a positive whole duration: `3` or `3s` means three elapsed seconds;
-`60t` means 60 server ticks at the current TPS. Modes, scope, and dimension
-can be combined in either order. Each modifier may appear once.
+Use `3` or `3s` for three elapsed seconds, or `60t` for 60 server ticks at
+the current TPS. Use positive whole numbers. You can combine a recording mode,
+a scope and a dimension in any order. Each modifier may appear once.
 The default collects timings for every loaded ticking object across all
 dimensions, without stack sampling or exact calls, and initially shows averages.
 
 | Modifier | Meaning and default | Compatibility |
 | --- | --- | --- |
-| `sample` | Add sampled stack traces; off by default | Every scope and peak; cannot combine with calls |
-| `calls` | Add exact method counts and timings; off by default | Every scope and peak; needs the matching server Java agent; cannot combine with sample |
-| `peak` | Initially show each object's largest total time within one server tick; default is average | Every scope, sample and calls |
+| `sample` | Collect stack traces for ticking objects | One recording mode per run |
+| `calls` | Record method counts and timings for ticking objects | Requires the Java agent; one recording mode per run |
+| `locations` | Map server-thread work to observed locations | Requires the Java agent; one recording mode per run |
+| `peak` | Initially show each object's largest total time within one server tick; default is average | Every recording mode and scope |
 | `full` | Trace unlimited method repeats (-1) for this run; default is configured repeat limit | Requires explicit calls; keeps every safety budget |
 | `no-tickets` | Skip chunk ticket sources and levels for this run; recorded by default | Every mode and scope; chunk readiness, generation, tracking and players remain |
 | `no-runtime`, `no-generation`, `no-ticket-levels`, `no-ticket-sources`, `no-visibility`, `no-players` | Skip the corresponding Heatmap layer for this run; all are recorded by default | Every mode and scope |
@@ -75,6 +76,7 @@ dimensions, without stack sampling or exact calls, and initially shows averages.
 | `sphere` | 3D sphere around the center | Requires radius |
 | `box <from x y z> <to x y z>` | Volume including both block corners, in either order | One scope per run |
 | `chunks <cx cz> [to <cx cz>]` | Inclusive rectangle of chunks at full world height; defaults to one chunk | One scope per run |
+| `xz "minX,minZ,maxX,maxZ;..."` | Exact union of block X/Z rectangles at all heights; upper edges excluded | One scope per run; preserves selection holes |
 | `entity <uuid or selector or numericId>` | Only that entity | One scope per run; available in every mode |
 | `block <x y z>` | Only ticks at that block position | One scope per run; available in every mode |
 
@@ -116,7 +118,12 @@ object within one server tick are added before finding its peak. The web
 Individual tab offers Average, Peak and Per tick; Stack trace opens that
 object's samples for the selected tick (or its peak tick in Peak mode).
 
-Use `stop` to export a running recording early.
+In timings, sample and calls reports, the tick timeline runs from the start of
+TickSight's tick-start callback to the start of its tick-end callback. Overlapping
+object timings count once. The remainder includes work outside the selected
+scope or hooks. A missing tick boundary leaves the total unavailable.
+
+Use `/ticksight stop` to export a running recording early.
 
 Server reports also record chunk and player state at the end of each recorded
 server tick. A complete first snapshot is followed by changes and removals,
@@ -135,21 +142,16 @@ distinct from propagated effective levels; matching source candidates are not
 claimed to be a unique cause. NeoForge's shared forced-ticket owner groups are
 recorded separately when the native ticket no longer retains an owner key.
 
-The state stream has its own estimated storage budget within the existing recording
-memory and safety limits (at most 32 MiB, leaving room in the 128 MiB archive for
-object data). A cutoff retains complete frames and marks later state unknown.
-Lightweight client overlay exports omit this stream; the original server report
-and HTTP export retain it.
+If chunk telemetry reaches its storage limit, the report keeps the complete
+frames and marks later state as unknown. Use the server report to inspect
+these frames. During a `locations` recording, enabled chunk layers have a
+quarter of the recording memory budget. Use `no-layers` to dedicate that
+memory to Locations.
 
-The layer flags disable collection, rather than hiding data in the viewer.
-`no-ticket-sources` skips ticket enumeration, owners and propagation;
-`no-ticket-levels` skips exported effective levels while sources retain their own
-native levels. `no-tickets` combines both. `no-layers` skips the entire collector;
-`no-layers players` records only player frames without inspecting chunk holders.
-Positive names must be adjacent: `no-layers players peak` is valid,
-`no-layers peak players` is not. Negative flags take priority regardless of order.
-The report marks disabled layers as not recorded. CPU object profiling and
-client-side axes are independent; GUI/API defaults still record every layer.
+Use layer flags to reduce how much state the server records. For example,
+`no-tickets` skips ticket levels and sources, and `no-layers players` records
+only player frames. List the layers you want immediately after `no-layers`.
+An explicit `no-…` flag disables its layer wherever it appears in the command.
 
 The report records who started the run. For a player, TickSight saves the
 account name and UUID known to the server at that moment. For a command, the
@@ -165,7 +167,7 @@ client's profiling data. Exact call trees are available in the server report.
 ### Help and settings
 
 `/ticksight help` is a short index; `help run`, `help scopes`,
-`help calls`, `help settings`, `help commands` and individual modifier
+`help calls`, `help agent`, `help settings`, `help commands` and individual modifier
 topics explain details with clickable examples. Clicking inserts an editable
 command; it executes only after you send it.
 
@@ -198,6 +200,7 @@ for online clients after changing those values.
 | --- | --- |
 | `run <duration> [modifiers...]` | Start a recording |
 | `stop` | End collection and export the data collected so far |
+| `agent status` | Show preparation, recording and Locations cache status |
 | `configure` | Open the interactive settings menu |
 | `set <field> <value>` | Validate, save and apply one setting |
 | `allow <player>` / `deny <player>` | Grant or revoke access to the profiler screen by player name or player selector |
@@ -208,13 +211,74 @@ for online clients after changing those values.
 All server commands require operator level 4. To edit profiler screen access
 by UUID, use `/ticksight set allowedPlayers` with a quoted JSON array of player UUIDs.
 
-### Method call counts
+### Java agent setup for `calls` and `locations`
 
-To enable exact call counts, keep the agent jar next to your server launch script
-and add `-javaagent:ticksight-call-trace-agent-<version>.jar` to the JVM options
-before starting the server. Install the regular TickSight jar in `mods/`. Build
-the agent with `./gradlew :call-trace-agent:collectJar` (`.\gradlew.bat :call-trace-agent:collectJar`
-in Windows PowerShell) to place it in `build/libs`.
+The mod JAR includes the agent. To load it when you first use either mode, add
+the following JVM option and restart the server. On a standard Forge or NeoForge
+server, put it on its own line in `user_jvm_args.txt`.
+
+```text
+-Djdk.attach.allowAttachSelf=true
+```
+
+For a single recording, run `/ticksight run 5t calls` or
+`/ticksight run 5t locations`. TickSight prepares the requested mode and
+restores the instrumented classes afterwards. Basic timings and stack sampling
+work without the agent.
+
+If the JVM reports that dynamic agent loading is disabled, you can enable it
+with `-XX:+EnableDynamicAgentLoading` at startup. For servers that disable
+dynamic attachment or run without the `jdk.attach` module, place the standalone
+agent from the same TickSight version beside the launch script and add
+`-javaagent:ticksight-call-trace-agent-<version>.jar` to the JVM options.
+Build the standalone JAR with `./gradlew :call-trace-agent:collectJar`.
+
+### Locations
+
+Open the report from `/ticksight run 5t locations` and select **Heatmap**.
+Choose **In server ticks** for entity ticks, block updates and event listeners, or
+**Between-tick tasks** for queued work on the server thread. These windows
+exclude idle time between tasks and work on other threads.
+
+Select a handler to see where it spent time. When an exact position is available,
+right-click it and choose **Copy teleport command**. A chunk-level result narrows
+the search to a chunk. **Call source** marks the calling object when the target
+lacks usable coordinates. If neither position is known, the report still shows
+the measured time under **Dimension only** or **Unknown**. For a chunk or X/Z
+selection, a chunk that only partly overlaps the selection counts as unresolved.
+
+### Reusing a prepared agent
+
+Preparing loaded classes can take time and slow server ticks. To take several
+profiles in succession, prepare once and wait for the ready message:
+
+```text
+/ticksight agent prepare locations
+```
+
+Then run your `locations` profiles. Use `/ticksight agent prepare calls` for call
+trees or `/ticksight agent prepare all` for both modes. Check readiness with
+`/ticksight agent status`. When finished, or before changing modes, run
+`/ticksight agent restore`. The first calls to a newly loaded class may run
+before the agent can instrument it.
+
+To prepare automatically at server startup, set `agentPrepareOnStart` to
+`locations`, `calls`, or `all`. The default is `off`. An explicitly prepared
+agent stays available between recordings. TickSight reminds operators every
+three minutes while it remains prepared.
+
+Use `/ticksight configure` to see these settings or `/ticksight set <field> <value>`
+to change one.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `agentRetransformBudgetMsPerTick` | 500 ms | Shared time budget for installing and restoring classes. Lower it to spread preparation over more ticks. A single JVM call can exceed the budget. |
+| `agentMaxClassesPerBatch` | 64 | Maximum classes per batch across all workers (1–256). A change takes effect when the next batch is planned. |
+| `agentPrepareThreads` | 4 | Maximum workers for the next preparation (1–8). All workers share the tick budget. |
+| `agentProgressIntervalSeconds` | 7 | Seconds between progress messages. Set to 0 or less to disable periodic messages. |
+| `agentResetTickLag` | `true` | Clears accumulated scheduling delay during preparation and restoration. Set to `false` to let the server catch up on its usual schedule. |
+
+### Method call counts
 
 ```text
 /ticksight set callTraceTickLimitMs 1536
@@ -227,16 +291,13 @@ in Windows PowerShell) to place it in `build/libs`.
 Run `calls` without a target to record ticking entities, block entities, and
 scheduled block and fluid ticks in one report. Each object has a separate tree,
 including blocks at different positions or in different dimensions. To
-record one object, use its numeric entity ID, UUID, or an entity selector. The
-entity argument offers the normal Minecraft crosshair suggestions. The block
-argument suggests coordinates of the block you are looking at. The report's **Calls** tab shows the
-method tree for each recorded object and tick. Each row shows the call count,
-total time, and self time after subtracting recorded child calls. The percentages
-use the object's recorded time in that tick. The Heatmap switch colors siblings
-from green at zero to red at the highest sibling value, using the selected numeric
-sort metric. Sorting by name keeps the previous color metric. The per-parent value is the total child
-calls divided by the parent calls on that branch. Timing methods adds some overhead during recording.
-`traceInterval` only controls stack sampling.
+focus on a single target, use `entity` or `block` as in the examples above.
+
+Open **Calls** and choose an object and tick. Each row shows the number of calls,
+total time, and self time after subtracting recorded child calls. Percentages
+use the object's recorded time in that tick. **Calls per parent** shows the average
+number of child calls per parent call on that branch. The Heatmap switch colors
+sibling rows by the selected numeric metric.
 
 The **Profile** action on an Individual row copies a six-tick `calls` command
 for that object. It uses an entity's UUID or a block's coordinates in the
@@ -259,29 +320,24 @@ to each parent path. Omitted invocations are marked on the row. Their self time
 is unavailable, and child counts refer to the traced invocations of the parent.
 Use `/ticksight set callTraceMaxRepeats 128` to apply a limit to the next recording.
 
-Call recordings also have the following safety settings. Existing values are
-preserved when loading the config, and missing settings are written with their defaults.
+New configurations use the following recording limits. Existing configurations
+keep their saved values.
 
 ```json
 {
   "callTraceTickLimitMs": 1536,
   "callTraceMaxRepeats": 128,
   "callTraceHardTickLimitMs": 5000,
-  "callTraceMemoryLimitMiB": 128,
+  "callTraceMemoryLimitMiB": 1024,
   "callTraceHeapReserveMiB": 256
 }
 ```
 
-The hard limit uses an independent watchdog, checked every 10 ms during a tick.
-It disables recording even if the server thread has not reached another method
-hook. It does not interrupt Minecraft's tick or forcibly stop its thread. JVM
-pauses and OS scheduling can delay watchdog execution. The partial report is
-finalized after the server thread returns and safely closes the current tick.
-
-The call-recording memory budget (`callTraceMemoryLimitMiB`) defaults to 128 MiB.
-The JVM heap reserve (`callTraceHeapReserveMiB`) defaults to 256 MiB; recording
-stops if free heap falls below it. Exported profile JSON is limited to 128 MiB.
-`full` leaves these safeguards enabled.
+A watchdog checks the hard tick limit while the server thread is busy.
+If it stops recording, TickSight finalizes the partial report when the server
+thread finishes the tick. Recording also stops when it exhausts the memory
+budget or free heap falls below the reserve. The exported JSON has a separate
+limit of 128 MiB. These limits also apply to `full` recordings.
 
 Reports whose uploads are disabled or fail, and partial call reports, are saved
 as JSON under `ticksight/profiles/`. The directory retains the latest 32 saved
@@ -295,6 +351,34 @@ and generated classes the agent cannot transform are outside that coverage.
 Constructor bodies are counted from the point where the object is initialized.
 Use short recordings to limit the overhead from recording calls.
 
+### Locations cache
+
+TickSight remembers which classes the JVM rejected when tried individually.
+During the next preparation it retries those classes separately so the others
+can stay in larger batches. This cache is enabled by default.
+
+Use `/ticksight agent cache locations` to inspect available class resources in
+the background. `/ticksight agent status` displays progress, and
+`/ticksight agent cache stop` saves the completed work. The job pauses during
+profiling and agent transitions. Its budget is separate from retransformation.
+Set `agentCacheMinMsPerTick` and `agentCacheMaxMsPerTick` with
+`/ticksight configure` or `/ticksight set`. Defaults are 0 and 1 ms per tick,
+respectively. Use a positive minimum such as 0.1 to advance under load.
+
+Modpack authors can build an index before starting Minecraft. Substitute the
+paths to the agent, game, loader, mods and configuration files from your pack.
+In this example, `agent.jar` is the standalone agent from the matching release.
+
+```text
+java -jar agent.jar ticksight-locations.index 1.21.1 NeoForge-21.1.264 server.jar loader.jar mods/example.jar config/example.json
+```
+
+Place `ticksight-locations.index` next to `ticksight.json` before
+`/ticksight agent prepare locations`. The index and locally saved
+`ticksight-locations.cache` can avoid repeated bytecode analysis when the
+runtime bytes match exactly. Classes whose transformed bytes differ are
+rechecked.
+
 ## Profile uploads
 
 TickSight's default hosted viewer is [ticksight.anixty.net](https://ticksight.anixty.net/).
@@ -304,8 +388,8 @@ an absolute HTTP(S) profile URL as a plain-text response. Set `uploadURL` in
 to disable uploads. Failed uploads leave the profiling results available for
 local export.
 
-The self-hosted receiver and browser viewer are in `web/`. See
-[web/README.md](web/README.md) for build and Windows deployment instructions.
+To host the receiver and browser viewer on your own domain, follow the
+[web viewer setup guide](web/README.md).
 
 ## Links
 

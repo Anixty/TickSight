@@ -1,9 +1,10 @@
 package net.anixty.ticksight.client
 
-import kotlinx.serialization.encodeToString
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.encodeToStream
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import net.minecraft.ChatFormatting
@@ -28,6 +29,7 @@ object ProfileExporter {
         prettyPrint = true
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     fun export(data: ProfilingData, owner: ProfileOwner, diagnosticsJson: String? = null): Component {
         val file = File(dir, "${sdf.format(Date())}.json")
         val diagnostics = buildJsonObject {
@@ -35,8 +37,9 @@ object ProfileExporter {
             put("owner", json.encodeToJsonElement(owner))
             put("exportedBy", "client")
         }
-        file.printWriter().use {
-            it.println(json.encodeToString(DataWithDiagnostics(data, diagnostics)))
+        file.outputStream().buffered().use {
+            json.encodeToStream(DataWithDiagnostics.serializer(), DataWithDiagnostics(data, diagnostics), it)
+            it.write('\n'.code)
         }
 
         val link = Component.literal(file.name).withStyle(ChatFormatting.UNDERLINE).withStyle {

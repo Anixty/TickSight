@@ -44,7 +44,7 @@
   $: runtime = server?.runtime;
   $: sampleCount = data.profile.traces?.count;
   $: status = recording?.completed === true ? 'Completed'
-    : recording?.completed === false || calls?.cutoff ? 'Partial recording' : undefined;
+    : recording?.completed === false || calls?.cutoff || data.profile.locations?.cutoff ? 'Partial recording' : undefined;
   $: summary = known([
     { label: 'Report JSON', value: bytes(data.reportFile?.bytes) },
     { label: 'Transferred', value: data.reportFile?.transferBytes != null
@@ -58,7 +58,7 @@
     { label: 'Timeline ticks', value: data.profile.timelineTicks > 0 ? count(data.profile.timelineTicks) : undefined },
     { label: 'Started', value: date(info.start) },
     { label: 'Owner', value: info.owner.name },
-    { label: 'Recorded data', value: calls ? 'Object timings · method calls'
+    { label: 'Recorded data', value: data.profile.locations ? 'Locations' : calls ? 'Object timings · method calls'
       : sampleCount ? 'Object timings · stack samples' : data.entries.some((group) => group.entries.length) ? 'Object timings' : undefined },
     { label: 'Stack samples', value: count(sampleCount) },
     { label: 'Objects', value: data.entries.reduce((sum, group) => sum + group.entries.length, 0).toLocaleString() },
@@ -66,7 +66,7 @@
   ]);
   $: recordingFields = known([
     { label: 'Mode', value: recording?.mode === 'calls' ? 'Exact method calls' : recording?.mode === 'sample' ? 'Stack sampling'
-      : recording?.mode === 'timings' ? 'Object timings' : undefined },
+      : recording?.mode === 'locations' ? 'Locations' : recording?.mode === 'timings' ? 'Object timings' : undefined },
     { label: 'Requested duration', value: recording?.requestedDuration
       ? unit(recording.requestedDuration.amount, recording.requestedDuration.unit === 'ticks' ? 'ticks' : 's') : undefined },
     { label: 'Initial view', value: recording?.initialView ?? (typeof data.profile.peakMode === 'boolean' ? data.profile.peakMode ? 'Peak' : 'Average' : undefined) },
@@ -77,8 +77,7 @@
     { label: 'Sampler jitter', value: recording?.samplingDeviationNanos != null ? `±${nanos(recording.samplingDeviationNanos)}` : undefined },
     { label: 'Samples / elapsed s', value: sampleCount != null && info.duration != null && info.duration > 0
       ? number.format(sampleCount * 1000 / info.duration) : undefined },
-    { label: 'Stop reason', value: recording?.stopReason ? stopLabels[recording.stopReason] ?? recording.stopReason
-      : calls?.cutoff?.reason ? stopLabels[calls.cutoff.reason] ?? calls.cutoff.reason : undefined },
+    { label: 'Stop reason', value: stopReason ? stopLabels[stopReason] ?? stopReason.replaceAll('_', ' ') : undefined },
     { label: 'Stopped at tick', value: count(calls?.cutoff?.tick) },
     { label: 'Tick limit', value: unit(limits?.tickLimitMs ?? calls?.limitMs, 'ms') },
     { label: 'Watchdog limit', value: unit(limits?.hardTickLimitMs ?? calls?.hardLimitMs, 'ms') },
@@ -86,10 +85,22 @@
     { label: 'Memory budget', value: unit(limits?.memoryLimitMiB ?? calls?.memoryLimitMiB, 'MiB') },
     { label: 'Heap reserve', value: unit(limits?.heapReserveMiB ?? calls?.heapReserveMiB, 'MiB') },
     { label: 'Recorder reservation', value: bytes(calls?.reservedBytes) },
-    { label: 'Skipped classes', value: count(calls?.skippedClasses) },
-    { label: 'Skipped constructors', value: count(calls?.skippedMethods) },
+    { label: 'Instrumentation coverage', value: recording?.coveragePartial ? 'Partial' : undefined },
+    { label: 'Skipped classes', value: count(calls?.skippedClasses ?? data.profile.locations?.skippedClasses) },
+    { label: 'Skipped methods', value: count(calls?.skippedMethods) },
+    { label: 'Receiver types with uninstrumented bodies', value: data.profile.locations?.uninstrumentedReceiverTypes
+      ? count(data.profile.locations.uninstrumentedReceiverTypes) : undefined },
+    { label: 'Late classes instrumented', value: lateClasses ? `${lateClasses.instrumented}/${lateClasses.observed}` : undefined },
+    { label: 'Late-class queue overflow', value: lateClasses?.overflow ? count(lateClasses.overflow) : undefined },
+    { label: 'Late classes pending at start', value: lateClasses?.pendingAtStart ? count(lateClasses.pendingAtStart) : undefined },
+    { label: 'Prepared modes', value: recording?.agentPrepared },
+    { label: 'Agent tick budget', value: unit(recording?.agentRetransformBudgetMsPerTick, 'ms/t') },
+    { label: 'Agent preparation threads', value: count(recording?.agentPrepareThreads) },
+    { label: 'Agent tick lag reset', value: flag(recording?.agentResetTickLag) },
     { label: 'Recording started', value: recording?.started === false ? 'No' : undefined }
   ]);
+  $: lateClasses = calls?.lateClasses ?? data.profile.locations?.lateClasses;
+  $: stopReason = recording?.stopReason ?? calls?.cutoff?.reason ?? data.profile.locations?.cutoff;
   $: telemetryFields = known([
     { label: 'Format', value: telemetry ? `v${telemetry.version}` : undefined },
     { label: 'Snapshots', value: count(telemetry?.frames.length) },
@@ -106,6 +117,9 @@
     { label: 'Watchdog limit', value: unit(settings?.callTraceHardTickLimitMs, 'ms') },
     { label: 'Memory budget', value: unit(settings?.callTraceMemoryLimitMiB, 'MiB') },
     { label: 'Heap reserve', value: unit(settings?.callTraceHeapReserveMiB, 'MiB') },
+    { label: 'Configured agent tick budget', value: unit(settings?.agentRetransformBudgetMsPerTick, 'ms/t') },
+    { label: 'Configured preparation threads', value: count(settings?.agentPrepareThreads) },
+    { label: 'Configured tick lag reset', value: flag(settings?.agentResetTickLag) },
     { label: 'Captured', value: settings ? date(info.capturedAt) : undefined }
   ]);
   $: serverFields = known([

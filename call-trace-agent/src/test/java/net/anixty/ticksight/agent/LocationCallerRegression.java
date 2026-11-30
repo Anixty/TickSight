@@ -1,0 +1,176 @@
+package net.anixty.ticksight.agent;
+
+import java.util.List;
+import java.util.Objects;
+import static net.anixty.ticksight.agent.LocationRecorder.*;
+
+/** Drives the recorder's normal stack and binding operations with deterministic nanoseconds. */
+final class LocationCallerRegression {
+    private static final long MS = 1_000_000L;
+    private final Object server = new Object();
+    private final Point a = exact("one", 1, "entity", true);
+    private final Point b = exact("one", 2, "block_entity", true);
+    private final Point c = exact("one", 3, "block_entity", true);
+    private final Object unseen = new Object();
+    private final Bridge bridge = new Bridge() {
+        public boolean isServer(Object candidate) { return candidate == server; }
+        public void tickStarted(int tick, long millis, long nanos) {}
+        public void tickEnded() {}
+        public Point receiver(Object receiver) { return receiver instanceof Point p ? p : null; }
+        public boolean mayBeReceiver(Object receiver) { return receiver instanceof Point; }
+        public Point locate(int kind, Object receiver, Object first, Object second, Object world) {
+            return first instanceof Point p ? p : null;
+        }
+    };
+    private final LocationRecorder recorder;
+    private long now;
+
+    private LocationCallerRegression() { this(128_000_000); }
+    private LocationCallerRegression(long budget) {
+        recorder = new LocationRecorder(bridge, 1_000 * MS, budget, 0);
+    }
+
+    static void run() {
+        new LocationCallerRegression().exclusive();
+        new LocationCallerRegression().lateBinding(false);
+        new LocationCallerRegression().lateBinding(true);
+        new LocationCallerRegression().tasks();
+        new LocationCallerRegression(3 * 768).memoryCutoff();
+    }
+
+    private static Point exact(String dimension, int x, String kind, boolean included) {
+        boolean entity = kind.equals("entity");
+        return new Point(dimension, x, 70, 9, kind, kind, entity ? 45 : null, entity ? "entity-uuid" : null, included);
+    }
+
+    private long open(int kind, Object first, String operation) {
+        long token = recorder.open(kind, kind == RECEIVER ? first : server, first, null, operation, now);
+        if (token == 0) throw new AssertionError("missing scope: " + kind + " " + operation);
+        return token;
+    }
+
+    private void interval(int kind, Object first, String op, int millis) {
+        long token = open(kind, first, op);
+        now += millis * MS;
+        recorder.close(token, false, now);
+    }
+
+    private void exclusive() {
+        long tick = open(SERVER_TICK, null, null);
+        long actor = open(ENTITY, a, null);
+        interval(LEVEL_BLOCK_OPERATION, b, "direct", 4);
+        long endpoint = open(ENDPOINT_ARGUMENT, b, "address");
+        interval(ENDPOINT_ARGUMENT, unseen, "addressChild", 2);
+        long owner = open(RECEIVER, b, null);
+        interval(ENDPOINT_ARGUMENT, unseen, "ownerChild", 3);
+        recorder.close(owner, true, now);
+        recorder.close(endpoint, false, now);
+        interval(ENDPOINT_ARGUMENT, unseen, "resumed", 5);
+        Point otherWorld = new Point("two", null, null, null, "world", "other", null, null, true);
+        long explicit = open(EXPLICIT_WORLD, otherWorld, "crossWorld");
+        now += 6 * MS;
+        interval(ENDPOINT_ARGUMENT, unseen, "acrossBoundary", 1);
+        recorder.close(explicit, false, now);
+        long world = open(WORLD, otherWorld, null);
+        interval(ENDPOINT_ARGUMENT, unseen, "worldTick", 1);
+        recorder.close(world, false, now);
+        Point chunk = new Point("one", 16, null, 0, "chunk", "chunk", null, null, true);
+        interval(CHUNK, chunk, "chunk", 1);
+        Point overlap = new Point("one", 0, null, 0, "chunk_scope_overlap", "overlap", null, null, true);
+        interval(CHUNK, overlap, "overlap", 1);
+        Point outside = exact("one", 10, "block_entity", false);
+        long external = open(RECEIVER, outside, null);
+        now += MS;
+        interval(ENDPOINT_ARGUMENT, unseen, "outsideChild", 1);
+        recorder.close(external, false, now);
+        recorder.close(actor, false, now);
+        interval(ENDPOINT_ARGUMENT, unseen, "unowned", 1);
+        recorder.close(tick, true, now);
+        Window window = recorder.result().windows().get(0);
+        if (!window.partial()) throw new AssertionError("partial window lost");
+        checkTotal(window, 27);
+        check(window, "direct", 4, b, null);
+        check(window, "addressChild", 2, null, a);
+        check(window, "ownerChild", 3, null, b);
+        check(window, "resumed", 5, null, a);
+        check(window, "crossWorld", 6, otherWorld, a);
+        check(window, "acrossBoundary", 1, null, null);
+        check(window, "worldTick", 1, null, null);
+        check(window, "chunk", 1, chunk, null);
+        check(window, "overlap", 1, overlap, null);
+        check(window, "outsideChild", 1, null, null);
+        check(window, "unowned", 1, null, null);
+    }
+
+    private void lateBinding(boolean mixedScope) {
+        Object handler = new Object();
+        recorder.observe(handler, b, now);
+        for (Point caller : List.of(a, c)) {
+            long tick = open(SERVER_TICK, null, null);
+            long actor = open(RECEIVER, caller, null);
+            for (int i = 0; i < 40; i++) interval(ENDPOINT_ARGUMENT, handler, "shared", 1);
+            recorder.close(actor, false, now);
+            recorder.close(tick, false, now);
+        }
+        recorder.observe(handler, exact("one", 9, "block_entity", !mixedScope), now);
+        Point target = mixedScope ? null : new Point("one", null, null, null, "world", "Shared handler", null, null, true);
+        List<Window> windows = recorder.result().windows();
+        for (int i = 0; i < 2; i++) {
+            Window window = windows.get(i);
+            checkTotal(window, 40);
+            check(window, "shared", 40, target, i == 0 ? a : c);
+            if (window.work().size() > 4) throw new AssertionError("retained a row per invocation");
+        }
+    }
+
+    private void tasks() {
+        Object wrapped = new Object(), raw = new Object(), unrelated = new Object();
+        long tick = open(SERVER_TICK, null, null);
+        long actor = open(RECEIVER, a, null);
+        recorder.admit(wrapped, true, now);
+        recorder.admit(raw, false, now);
+        // Pumping an unrelated task while A is active must not lend it A's coordinates.
+        long nestedTask = open(TASK, unrelated, null);
+        interval(ENDPOINT_ARGUMENT, unseen, "differentTask", 1);
+        recorder.close(nestedTask, false, now);
+        recorder.close(actor, false, now);
+        recorder.close(tick, false, now);
+        for (Object item : List.of(raw, wrapped, wrapped)) {
+            long task = open(TASK, item, null);
+            interval(ENDPOINT_ARGUMENT, unseen, "queued", 2);
+            recorder.close(task, false, now);
+        }
+        List<Window> windows = recorder.result().windows();
+        check(windows.get(0), "differentTask", 1, null, null);
+        for (int i = 1; i <= 3; i++) {
+            if (!windows.get(i).betweenTicks()) throw new AssertionError("missing between-tick window");
+            checkTotal(windows.get(i), 2);
+            check(windows.get(i), "queued", 2, null, i == 2 ? a : null);
+        }
+    }
+
+    private void memoryCutoff() {
+        open(SERVER_TICK, null, null);
+        open(RECEIVER, a, null);
+        interval(ENDPOINT_ARGUMENT, unseen, "admitted", 4);
+        long rejected = recorder.open(ENDPOINT_ARGUMENT, server, unseen, null, "overBudget", now);
+        Report report = recorder.result();
+        Window window = report.windows().get(0);
+        if (rejected != 0 || !"memory".equals(report.cutoff()) || !window.partial())
+            throw new AssertionError("source keys did not respect the capture budget");
+        check(window, "admitted", 4, null, a);
+        checkTotal(window, 4);
+    }
+
+    private static void check(Window window, String operation, int millis, Point target, Point caller) {
+        List<Work> rows = window.work().stream().filter(w -> operation.equals(w.operation())).toList();
+        if (rows.size() != 1 || rows.get(0).nanos() != millis * MS
+                || !Objects.equals(target, rows.get(0).point()) || !Objects.equals(caller, rows.get(0).callerPoint()))
+            throw new AssertionError(operation + ": " + rows);
+    }
+
+    private static void checkTotal(Window window, int millis) {
+        if (window.elapsedNanos() != millis * MS || window.work().stream().mapToLong(Work::nanos).sum() != millis * MS)
+            throw new AssertionError("exclusive total: " + window);
+    }
+}

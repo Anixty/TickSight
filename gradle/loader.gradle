@@ -4,6 +4,22 @@ versionProperties.each { key, value -> project.ext.set(key.toString(), value) }
 apply from: rootProject.file('gradle/base.gradle')
 def loader = property('loom.platform').toString()
 def commonProject = project(":${mcVersion}")
+def agentJar = project(':call-trace-agent').tasks.named('shadowJar').flatMap { it.archiveFile }
+def agentDigest = layout.buildDirectory.file('generated/ticksight/agent.sha256')
+def generateAgentDigest = tasks.register('generateAgentDigest') {
+    inputs.file(agentJar)
+    outputs.file(agentDigest)
+    doLast {
+        def sha256 = java.security.MessageDigest.getInstance('SHA-256')
+        agentJar.get().asFile.withInputStream { stream ->
+            byte[] buffer = new byte[8192]
+            for (int size = stream.read(buffer); size >= 0; size = stream.read(buffer)) sha256.update(buffer, 0, size)
+        }
+        def output = agentDigest.get().asFile
+        output.parentFile.mkdirs()
+        output.setText(sha256.digest().encodeHex().toString() + '\n', 'US-ASCII')
+    }
+}
 def platformName = loader == 'neoforge' ? 'NeoForge' : loader.capitalize()
 base { archivesName = "${rootProject.archives_base_name}-${loader}" }
 architectury {
@@ -54,6 +70,12 @@ processResources {
     filesMatching(['fabric.mod.json', 'META-INF/mods.toml', 'META-INF/neoforge.mods.toml']) { expand(props) }
 }
 shadowJar {
+    // Keep the release agent opaque to ModLauncher and the remapper.
+    from(agentJar) {
+        into 'META-INF/ticksight'
+        rename { 'agent.jar' }
+    }
+    from(generateAgentDigest) { into 'META-INF/ticksight' }
     // The dependencies contribute a versioned module descriptor, which Shadow
     // drops. Forge 1.20.1 rejects Multi-Release jars without any versioned classes.
     addMultiReleaseAttribute = false

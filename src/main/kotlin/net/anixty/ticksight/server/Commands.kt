@@ -28,6 +28,7 @@ val TICKSIGHT_COMMAND
                 1
             }
             .then(RunCommand().build())
+            .then(agentCommand())
             .then(configureCommand())
             .then(helpCommand())
             .then(
