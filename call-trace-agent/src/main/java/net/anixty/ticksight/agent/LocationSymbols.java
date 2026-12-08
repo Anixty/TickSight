@@ -34,6 +34,9 @@ final class LocationSymbols {
     }
 
     private static final Map<String, String> TYPES = Map.ofEntries(
+            entry("net/minecraft/class_2248", "net/minecraft/world/level/block/Block"),
+            entry("net/minecraft/class_2680", "net/minecraft/world/level/block/state/BlockState"),
+            entry("net/minecraft/class_5558", "net/minecraft/world/level/block/entity/BlockEntityTicker"),
             entry("net/minecraft/class_1297", "net/minecraft/world/entity/Entity"),
             entry("net/minecraft/class_1309", "net/minecraft/world/entity/LivingEntity"),
             entry("net/minecraft/class_2818", "net/minecraft/world/level/chunk/LevelChunk"),
@@ -59,6 +62,12 @@ final class LocationSymbols {
     );
 
     private static final Map<String, String> MEMBERS = Map.ofEntries(
+            entry("method_14226", "doTick"), entry("m_9240_", "doTick"),
+            entry("method_9562", "getDrops"), entry("method_9609", "getDrops"),
+            entry("method_9548", "entityInside"), entry("m_7892_", "entityInside"),
+            entry("m_49869_", "getDrops"), entry("m_49874_", "getDrops"),
+            entry("method_30311", "broadcastBlockEntityIfNeeded"), entry("m_288224_", "broadcastBlockEntityIfNeeded"),
+            entry("m_155252_", "tick"),
             entry("method_5438", "getItem"), entry("method_5434", "removeItem"),
             entry("method_5447", "setItem"), entry("method_5444", "getMaxStackSize"),
             entry("method_5439", "getContainerSize"), entry("method_5441", "removeItemNoUpdate"),

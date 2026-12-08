@@ -3,8 +3,8 @@
   import { afterNavigate } from '$app/navigation';
   import { page } from '$app/stores';
   import type { Entry, Profile } from '$lib/types';
-  import { entryInMapRects, parseMapRects } from '$lib/heatmap';
-  import { callSourceLabel, handlerInPeriod, instanceTiming, locationHandlerKey, locationHandlerLabel, mappedHandlerEntries,
+  import { entryInMapRects, parseMapRects, matchesRegistryId } from '$lib/heatmap';
+  import { mapAttributionLabel, handlerInPeriod, instanceTiming, locationHandlerKey, locationHandlerLabel, locationOperationLabel, mappedHandlerEntries,
     microseconds, readMapPeriod, readTick, tickOperation } from '$lib/profiling';
   import type { PageData } from './$types';
 
@@ -15,6 +15,7 @@
     const rects = parseMapRects(params);
     const dimension = params.get('dimension') ?? '';
     const source = params.get('source') ?? 'all';
+    const registryId = (params.get('registry') ?? '').trim().toLowerCase();
     const period = readMapPeriod(params, 'tick');
     const work = params.get('work');
     const handlers = work ? data.profile.locations?.phases?.handlers.filter(handler => handlerInPeriod(handler, period)
@@ -26,13 +27,17 @@
     const perTick = params.get('mode') === 'tick' || params.get('mode') === 'peak';
     const tick = readTick(params.get('tick'), data.timelineTicks);
     const workLabel = work === '*' ? 'All recorded operations' : handlers[0] && locationHandlerLabel(handlers[0]);
-    return { candidates, rects, dimension, source, period, perTick, tick, workLabel };
+    return { candidates, rects, dimension, source, registryId, period, perTick, tick, workLabel };
   }
 
   function getAggregateData(profile: Profile, selection: ReturnType<typeof mapSelection>) {
     const aggregateMap = new Map<string, { type: string; operation?: string; duration: number; count: number }>();
     function add(entry: Entry, duration: number) {
-      const operation = profile.locations ? callSourceLabel(entry) : tickOperation(entry.locationKind);
+      const role = mapAttributionLabel(entry);
+      const operation = entry.locationAttribution === 'host'
+        ? [role, entry.locationDetail?.portKey && `Port type ${entry.locationDetail.portKey}`,
+          entry.locationDetail?.item && `Associated item ${entry.locationDetail.item}`, entry.locationDetail?.component].filter(Boolean).join(' · ')
+        : profile.locations ? role ?? locationOperationLabel(entry) : tickOperation(entry.locationKind);
       const key = operation ? `${operation}\0${entry.type}` : entry.type;
       const val = aggregateMap.get(key);
       if (val) { val.duration += duration; val.count++; }
@@ -40,7 +45,8 @@
     }
     if (selection) {
       for (const entry of selection.candidates) {
-        if (selection.source !== 'all' && entry.source !== selection.source || !entryInMapRects(entry, selection.rects)) continue;
+        if (selection.source !== 'all' && entry.source !== selection.source || !matchesRegistryId(entry, selection.registryId)
+          || !entryInMapRects(entry, selection.rects)) continue;
         const value = selection.perTick ? instanceTiming(entry, selection.tick)?.time : entry.rate;
         if (value !== undefined) add(entry, value);
       }
@@ -65,6 +71,7 @@
     <span>Map selection · {selection.dimension} · {selection.source} · {selection.rects.length} {selection.rects.length === 1 ? 'rectangle' : 'rectangles'}</span>
     {#if data.profile.locations}<span>{selection.period === 'all' ? 'All work' : selection.period === 'between' ? 'Between-tick tasks' : 'In server ticks'}</span>{/if}
     {#if selection.workLabel}<span>{selection.workLabel}</span>{/if}
+    {#if selection.registryId}<span>Registry ID · {selection.registryId}</span>{/if}
     <span>{selection.perTick ? `Tick ${selection.tick}` : 'Average'} · Selection total {microseconds(total)} {unit}</span>
     {#if fromHeatmap}<button class="text-blue-400" on:click={() => history.back()}>Back to Heatmap</button>{/if}
     <a class="text-blue-400" href={$page.url.pathname}>Clear filter</a>

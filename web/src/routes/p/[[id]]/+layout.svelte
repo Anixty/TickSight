@@ -6,6 +6,7 @@
   import Hourglass from 'lucide-svelte/icons/hourglass';
   import User from 'lucide-svelte/icons/user';
   import logo from '../../../assets/logo.svg';
+  import { hasSampleView } from '$lib/profiling';
 
   export let data: LayoutData;
 
@@ -16,7 +17,7 @@
     { name: 'Heatmap', path: `${basePath}/heatmap` },
     { name: 'Chunks', path: `${basePath}/chunks` },
     { name: 'Aggregate', path: `${basePath}/aggregated` },
-    { name: 'Traces', path: `${basePath}/traces`, hidden: !!data.profile.callTrace || !!data.profile.locations || !data.profile.traces },
+    { name: 'Traces', path: `${basePath}/traces`, hidden: !hasSampleView(data.profile, data.diagnostics) },
     { name: 'Calls', path: `${basePath}/calls`, hidden: !data.profile.callTrace },
     { name: 'Info', path: `${basePath}/info` }
   ];

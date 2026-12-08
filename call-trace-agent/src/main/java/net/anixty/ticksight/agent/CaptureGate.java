@@ -30,12 +30,16 @@ public final class CaptureGate {
     }
 
     private static final Map<String, Probe> PROBES = Map.of(
+            "subscriberSnapshot", new Probe(false, LocationRecorder.class, "subscriberSnapshot", MethodType.methodType(void.class, long.class, Object.class)),
             "callEnter", new Probe(true, CallRecorder.class, "enter", MethodType.methodType(long.class, long.class, long.class, String.class, String.class, String.class)),
             "callExit", new Probe(true, CallRecorder.class, "exit", MethodType.methodType(void.class, long.class, long.class)),
             "locationEnter", new Probe(false, LocationRecorder.class, "enter",
                     MethodType.methodType(long.class, long.class, int.class, Object.class, Object.class, Object.class)),
             "locationOperation", new Probe(false, LocationRecorder.class, "enterOperation",
                     MethodType.methodType(long.class, long.class, int.class, Object.class, Object.class, Object.class, String.class)),
+            "locationLookupEnter", new Probe(false, LocationRecorder.class, "enterLookup",
+                    MethodType.methodType(long.class, long.class, int.class, Object.class, Object.class,
+                            Object.class, Object.class, Object.class, Object.class)),
             "locationExit", new Probe(false, LocationRecorder.class, "exit",
                     MethodType.methodType(void.class, long.class, long.class, boolean.class)),
             "locationToken", new Probe(false, LocationRecorder.class, "token", MethodType.methodType(long.class, long.class)),

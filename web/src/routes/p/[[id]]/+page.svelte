@@ -4,11 +4,11 @@
   import ValueControls from '$lib/ValueControls.svelte';
   import ResizableTable from '$lib/ResizableTable.svelte';
   import { indexTickSources, tickSource } from '$lib/tickSources';
-  import { colocatedBlockEntities, describeLocation, entryValue, handlerInPeriod, isCapability, instanceTiming, instanceCallTicks, instanceCallsUrl,
+  import { colocatedBlockEntities, describeLocation, entryValue, handlerInPeriod, hasSampleView, isCapability, instanceTiming, instanceCallTicks, instanceCallsUrl,
     instanceTraceUrl, locationHandlerKey, locationHandlerLabel, mappedHandlerEntries, profileCommand, shortOperation,
     readMapPeriod, readMode, readTick, microseconds, tickOperation } from '$lib/profiling';
   import type { PageData } from './$types';
-  import { chunkTeleport, parseMapRects, inRects, isRectSelected, mapCell } from '$lib/heatmap';
+  import { chunkTeleport, parseMapRects, inRects, isRectSelected, mapCell, matchesRegistryId } from '$lib/heatmap';
 
   export let data: PageData;
 
@@ -35,12 +35,13 @@
   $: mapRects = parseMapRects($page.url.searchParams);
   $: mapDimension = $page.url.searchParams.get('dimension');
   $: mapSource = $page.url.searchParams.get('source');
+  $: registryId = ($page.url.searchParams.get('registry') ?? '').trim().toLowerCase();
   $: needsColocated = data.profile.locations && groups.some(group =>
     group.entries.some(entry => isCapability(entry) && !entry.locationDetail));
   $: colocated = needsColocated ? colocatedBlockEntities(data.getAllEntries()) : undefined;
   $: filtered = groups.filter(group => !mapDimension || group.name === mapDimension).map(group => ({
     ...group,
-    entries: group.entries.filter(entry => (!mapSource || mapSource === 'all' || entry.source === mapSource)
+    entries: group.entries.filter(entry => matchesRegistryId(entry, registryId) && (!mapSource || mapSource === 'all' || entry.source === mapSource)
       && (!mapRects.length || (entry.locationKind === 'chunk' ? isRectSelected(mapRects, mapCell(entry.position.x, entry.position.z, 16))
         : inRects(entry.position.x, entry.position.z, mapRects)))
       && (!mapRects.length || mode !== 'tick' || instanceTiming(entry, tick) !== undefined))
@@ -69,6 +70,7 @@
   <div class="flex flex-wrap items-center gap-3 py-2 text-sm text-neutral-300">
     <span>Map selection · {mapRects.length} {mapRects.length === 1 ? 'rectangle' : 'rectangles'} · {mapSource ?? 'all'}
       {data.profile.locations ? ` · ${period === 'all' ? 'all periods' : period === 'between' ? 'between-tick tasks' : 'server ticks'}` : ''}</span>
+    {#if registryId}<span>Registry ID · {registryId}</span>{/if}
     {#if handlers?.length}<span>{work === '*' ? 'All recorded operations' : shortOperation(locationHandlerLabel(handlers[0]))}</span>{/if}
     <a class="text-blue-400" href={basePath}>Clear filter</a>
   </div>
@@ -138,12 +140,12 @@
             >
               Visit
             </button>
-            {#if !data.profile.locations && (!data.profile.callTrace || instanceCallTicks(data.profile.callTrace, entry))}
+            {#if data.profile.locations ? hasSampleView(data.profile, data.diagnostics) : !data.profile.callTrace || instanceCallTicks(data.profile.callTrace, entry)}
               <a
                 class="ml-3 text-blue-400"
                 href={data.profile.callTrace
                   ? instanceCallsUrl(basePath, entry, mode, tick)
-                  : instanceTraceUrl(basePath, dim, entry, mode, tick)}
+                  : instanceTraceUrl(basePath, dim, entry, mode, tick, data.profile.locations ? period : undefined, data.profile.locations ? work : null)}
               >{data.profile.callTrace ? 'Calls' : 'Stack trace'}</a>
             {/if}
             {#if !isChunk}<button

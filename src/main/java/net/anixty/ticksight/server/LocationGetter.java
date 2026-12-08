@@ -8,7 +8,7 @@ import java.lang.invoke.MethodType;
 final class LocationGetter {
     private static final MethodHandles.Lookup LOOKUP = MethodHandles.lookup();
     private static final MethodType OBJECT_GETTER = MethodType.methodType(Object.class, Object.class);
-    private static final LocationGetter MISSING = new LocationGetter(null);
+    static final LocationGetter MISSING = new LocationGetter(null);
     private MethodHandle handle;
 
     private LocationGetter(MethodHandle handle) {

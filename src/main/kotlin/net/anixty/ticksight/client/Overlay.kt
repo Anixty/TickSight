@@ -205,6 +205,17 @@ ShaderStateShard { GameRenderer.getPositionColorShader() }
                 val timing = "${(value / 1000).roundToInt()} μs/t"
                 val label = when {
                     block.locationAttribution == "caller" -> Component.translatable("text.ticksight.overlay_call_source", timing).string
+                    block.locationAttribution == "host" -> Component.translatable(when (block.locationKind) {
+                        "face_slot_host" -> "text.ticksight.overlay_face_host"
+                        "registry_port_host" -> "text.ticksight.overlay_port"
+                        "block_member_host" -> "text.ticksight.overlay_device"
+                        "dispatched_entity" -> "text.ticksight.overlay_dispatched_entity"
+                        "positioned_node" -> "text.ticksight.overlay_positioned_node"
+                        "prepared_transfer_source" -> "text.ticksight.overlay_transfer_source"
+                        "sided_state_source" -> "text.ticksight.overlay_state_source"
+                        else -> "text.ticksight.overlay_context"
+                    }, timing).string
+                    block.locationKind == "mapped_position_with_host" -> Component.translatable("text.ticksight.overlay_includes_host", timing).string
                     block.locationKind == "mapped_position_with_call_source" -> Component.translatable("text.ticksight.overlay_target_and_caller", timing).string
                     else -> timing
                 }

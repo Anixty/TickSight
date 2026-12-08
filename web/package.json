@@ -1,6 +1,6 @@
 {
   "name": "ticksight-web",
-  "version": "0.2.0-beta.2",
+  "version": "0.2.0-beta.7",
   "private": true,
   "scripts": {
     "dev": "vite dev",

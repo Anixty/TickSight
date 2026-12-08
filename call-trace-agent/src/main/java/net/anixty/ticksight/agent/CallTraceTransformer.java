@@ -17,7 +17,6 @@ import org.objectweb.asm.Label;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.commons.AdviceAdapter;
-import org.objectweb.asm.commons.AnalyzerAdapter;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
@@ -32,6 +31,10 @@ final class CallTraceTransformer implements ClassFileTransformer {
             "bootstrap", "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;", false);
     private static final Handle DISPATCH = new Handle(Opcodes.H_INVOKESTATIC, "net/anixty/ticksight/agent/DispatchGate",
             "bootstrap", "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;J)Ljava/lang/invoke/CallSite;", false);
+    private static final Handle CALLBACK = new Handle(Opcodes.H_INVOKESTATIC, "net/anixty/ticksight/agent/DispatchGate",
+            "bootstrapCallback", DISPATCH.getDesc(), false);
+    private static final Handle TICKER = new Handle(Opcodes.H_INVOKESTATIC, "net/anixty/ticksight/agent/DispatchGate",
+            "bootstrapTicker", DISPATCH.getDesc(), false);
     private static final Handle RELAY = new Handle(Opcodes.H_INVOKESTATIC, "net/anixty/ticksight/agent/DispatchGate",
             "bootstrapRelay", "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;JLjava/lang/Class;Ljava/lang/String;)Ljava/lang/invoke/CallSite;", false);
     private static final String SERVER = "net/minecraft/server/MinecraftServer";
@@ -49,6 +52,13 @@ final class CallTraceTransformer implements ClassFileTransformer {
     private static final String BLOCK_STATE = "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase";
     private static final String FLUID = "net/minecraft/world/level/material/FluidState";
     private static final String POS = "Lnet/minecraft/core/BlockPos;";
+    private static final String BLOCK_CLASS = "net/minecraft/world/level/block/Block";
+    private static final String STATE = "Lnet/minecraft/world/level/block/state/BlockState;";
+    private static final String BE = "Lnet/minecraft/world/level/block/entity/BlockEntity;";
+    private static final String STACK = "Lnet/minecraft/world/item/ItemStack;";
+    private static final String TICKER_CLASS = "net/minecraft/world/level/block/entity/BlockEntityTicker";
+    private static final String PLAYER = "net/minecraft/server/level/ServerPlayer";
+    private static final String CHUNK_HOLDER = "net/minecraft/server/level/ChunkHolder";
     private static final String BOOLEAN_SUPPLIER = "(Ljava/util/function/BooleanSupplier;)V";
     private static final Set<String> STORAGE = Set.of(
             "getSlots", "getStackInSlot", "insertItem", "extractItem", "getSlotLimit", "isItemValid", "setStackInSlot",
@@ -154,7 +164,8 @@ final class CallTraceTransformer implements ClassFileTransformer {
             return name.equals(SERVER) || name.equals(SERVER_LEVEL) || name.equals(LEVEL) || name.equals(EVENT_LOOP)
                     || name.equals(CHUNK_EXECUTOR) || name.equals(TICK_TASK) || name.equals(TICKING_BLOCK) || name.equals(BLOCK_STATE)
                     || name.equals(LEVEL_CHUNK) || name.equals(CHUNK_CACHE) || name.equals(GAME_MODE)
-                    || name.equals(ENTITY_BASE) || name.equals(LIVING)
+                    || name.equals(ENTITY_BASE) || name.equals(LIVING) || name.equals(PLAYER)
+                    || name.equals(CHUNK_HOLDER) || name.equals(BLOCK_CLASS)
                     || name.equals(FLUID) || LocationSymbols.blockEntityPackage(name);
         }
         return true;
@@ -181,9 +192,22 @@ final class CallTraceTransformer implements ClassFileTransformer {
                 || owner.startsWith("net/minecraftforge/eventbus/ConsumerEventHandler");
     }
 
-    private record DispatchRule(boolean task, boolean bus, boolean consumer, boolean relay) {
+    private static final Set<String> TICK_EVENTS = Set.of(
+            "net/neoforged/neoforge/event/tick/ServerTickEvent", "net/neoforged/neoforge/event/tick/ServerTickEvent$Pre",
+            "net/neoforged/neoforge/event/tick/ServerTickEvent$Post", "net/neoforged/neoforge/event/tick/LevelTickEvent",
+            "net/neoforged/neoforge/event/tick/LevelTickEvent$Pre", "net/neoforged/neoforge/event/tick/LevelTickEvent$Post",
+            "net/minecraftforge/event/TickEvent$ServerTickEvent", "net/minecraftforge/event/TickEvent$LevelTickEvent");
+
+    private record DispatchRule(boolean task, boolean bus, boolean consumer, boolean relay, boolean callbacks) {
+        boolean callback(MethodInsnNode call) {
+            return callbacks && call.getOpcode() == Opcodes.INVOKEINTERFACE
+                    && (call.owner.equals("java/lang/Runnable") && call.name.equals("run") && call.desc.equals("()V")
+                    || call.owner.equals("java/util/function/Consumer") && call.name.equals("accept")
+                        && call.desc.equals("(Ljava/lang/Object;)V"));
+        }
+
         boolean matches(MethodInsnNode call) {
-            return task && call.owner.equals("java/lang/Runnable") && call.name.equals("run") && call.desc.equals("()V")
+            return callback(call) || task && call.owner.equals("java/lang/Runnable") && call.name.equals("run") && call.desc.equals("()V")
                     || bus && (call.owner.equals("net/neoforged/bus/api/EventListener")
                         || call.owner.equals("net/minecraftforge/eventbus/api/IEventListener"))
                         && call.name.equals("invoke") && Type.getReturnType(call.desc).equals(Type.VOID_TYPE)
@@ -202,7 +226,10 @@ final class CallTraceTransformer implements ClassFileTransformer {
         boolean consumer = owner.startsWith("net/neoforged/bus/ConsumerEventHandler")
                 || owner.startsWith("net/minecraftforge/eventbus/ConsumerEventHandler");
         boolean relay = hook != null && hook.kind == HANDLER_BODY;
-        return task || bus || consumer || relay ? new DispatchRule(task, bus, consumer, relay) : null;
+        if (!(task || bus || consumer || relay)) return null;
+        boolean callbacks = relay && Arrays.stream(Type.getArgumentTypes(method.desc))
+                .anyMatch(type -> type.getSort() == Type.OBJECT && TICK_EVENTS.contains(type.getInternalName()));
+        return new DispatchRule(task, bus, consumer, relay, callbacks);
     }
 
     private static void wrapDispatch(MethodNode method, DispatchRule rule, long generation) {
@@ -212,7 +239,8 @@ final class CallTraceTransformer implements ClassFileTransformer {
                 var provider = rule.relay ? ListenerRelay.provider(call) : null;
                 if (provider != null || rule.matches(call)) {
                     String descriptor = "(L" + call.owner + ";" + call.desc.substring(1);
-                    var site = provider == null ? new InvokeDynamicInsnNode(call.name, descriptor, DISPATCH, generation)
+                    var site = provider == null ? new InvokeDynamicInsnNode(call.name, descriptor,
+                            rule.callback(call) ? CALLBACK : DISPATCH, generation)
                             : new InvokeDynamicInsnNode(call.name, descriptor, RELAY, generation,
                                     Type.getObjectType(provider.owner), provider.name);
                     method.instructions.set(instruction, site);
@@ -220,6 +248,24 @@ final class CallTraceTransformer implements ClassFileTransformer {
             }
             instruction = next;
         }
+    }
+
+    // At an accelerating device's actual ticker invocation the fourth argument is the ticked block entity.
+    // This also covers hidden method references without rewriting their generated classes.
+    private static boolean wrapTickers(MethodNode method, long generation) {
+        boolean found = false;
+        for (var instruction = method.instructions.getFirst(); instruction != null;) {
+            var next = instruction.getNext();
+            if (instruction instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKEINTERFACE
+                    && LocationSymbols.type(call.owner).equals(TICKER_CLASS) && LocationSymbols.method(call.name).equals("tick")
+                    && LocationSymbols.descriptor(call.desc).equals("(L" + LEVEL + ";" + POS + STATE + BE + ")V")) {
+                method.instructions.set(call, new InvokeDynamicInsnNode(call.name, "(L" + call.owner + ";" + call.desc.substring(1),
+                        TICKER, generation));
+                found = true;
+            }
+            instruction = next;
+        }
+        return found;
     }
 
     private static boolean clientOnly(List<AnnotationNode> annotations) {
@@ -303,10 +349,21 @@ final class CallTraceTransformer implements ClassFileTransformer {
         }
         try {
             boolean receiver = false;
-            for (var method : type.getDeclaredMethods()) {
+            var methods = type.getDeclaredMethods();
+            for (var method : methods) {
+                if (method.getParameterCount() == 1
+                        && PositionedNodes.possible(method.getModifiers(), Type.getMethodDescriptor(method))
+                        && PositionedNodes.nominate(type)) return Match.USEFUL;
+            }
+            for (var method : methods) {
                 int access = method.getModifiers();
                 if (!concrete(access) || (access & Opcodes.ACC_BRIDGE) != 0) continue;
-                LocationHook hook = locationHook(owner, access, method.getName(), Type.getMethodDescriptor(method), null);
+                String desc = Type.getMethodDescriptor(method);
+                if (ServiceDispatch.lookup(access, desc)) return Match.USEFUL;
+                if (EntityDispatchLoop.candidate(access, desc)) return Match.USEFUL;
+                if (BlockContact.candidate(access, method.getName(), desc) && BlockContact.modBlock(type)) return Match.USEFUL;
+                if (FaceSlotHosts.modClass(type) && FaceSlotHosts.reader(access, desc)) return Match.USEFUL;
+                LocationHook hook = locationHook(owner, access, method.getName(), desc, null);
                 if (hook == null) continue;
                 if (hook.kind != RECEIVER) return Match.USEFUL;
                 receiver = true;
@@ -325,9 +382,17 @@ final class CallTraceTransformer implements ClassFileTransformer {
     }
 
     Match publishedLocations(Class<?> type) {
-        if (!session.instrumentLocations || session.instrumentCalls) return Match.UNKNOWN;
+        if (!session.instrumentLocations) return Match.UNKNOWN;
         if (!locationLoader(type.getModule(), type.getClassLoader()))
             return Match.UNKNOWN;
+        if (FaceSlotHosts.candidate(type)) {
+            FaceSlotHosts.callbacks(type);
+            return Match.USEFUL;
+        }
+        if (FaceSlotHosts.selectedReader(type) || FaceSlotHosts.portSupport(type) || SidedStateDispatch.candidate(type)
+                || FreshTransfer.nominate(type) || SubscriberRegistry.candidate(type)) return Match.USEFUL;
+        if (session.instrumentCalls) return Match.UNKNOWN;
+        if (session.receiverEnabled(type)) return Match.USEFUL;
         var schema = PUBLISHED_LOCATIONS.get(type);
         Match match = schema.match;
         if (match == null) schema.match = match = inspectSchema(type);
@@ -350,7 +415,9 @@ final class CallTraceTransformer implements ClassFileTransformer {
                 @Override public MethodVisitor visitMethod(int access, String name, String desc, String signature,
                                                            String[] exceptions) {
                     LocationHook hook = declaration(owner, access, name, desc);
-                    useful |= hook != null && (receiver || hook.kind != RECEIVER);
+                    useful |= hook != null && (receiver || hook.kind != RECEIVER) || FaceSlotHosts.reader(access, desc)
+                            || ServiceDispatch.lookup(access, desc)
+                            || EntityDispatchLoop.candidate(access, desc) || BlockContact.candidate(access, name, desc);
                     return null;
                 }
             };
@@ -370,7 +437,10 @@ final class CallTraceTransformer implements ClassFileTransformer {
             boolean useful = (flags & ClassReader.SKIP_CODE) != 0
                     ? locationLoader && hook != null && (receiver || hook.kind != RECEIVER)
                     : matchMethod(owner, method, locationLoader, legacy, receiver).useful();
-            if (useful) return Match.USEFUL;
+            if (useful || locationLoader && (FaceSlotHosts.reader(method.access, method.desc)
+                    || ServiceDispatch.lookup(method.access, method.desc)
+                    || EntityDispatchLoop.candidate(method.access, method.desc) || BlockContact.candidate(method.access, method.name, method.desc)))
+                return Match.USEFUL;
         }
         return Match.EMPTY;
     }
@@ -404,7 +474,14 @@ final class CallTraceTransformer implements ClassFileTransformer {
         }
         if (session.deferUnhookedRedefinition(redefining)) return null;
         boolean onlyLocations = session.instrumentLocations && !session.instrumentCalls;
-        if (onlyLocations && LocationsCache.matchesEmpty(redefining, name, bytes, index, persisted)) {
+        Set<String> faceCallbacks = session.instrumentLocations ? FaceSlotHosts.preparedCallbacks(redefining) : Set.of();
+        boolean portSupport = session.instrumentLocations && FaceSlotHosts.portSupport(redefining);
+        boolean sidedDispatch = session.instrumentLocations && SidedStateDispatch.candidate(redefining);
+        boolean positioned = session.instrumentLocations && PositionedNodes.nominated(redefining);
+        boolean transfer = session.instrumentLocations && FreshTransfer.nominated(redefining);
+        boolean subscribers = session.instrumentLocations && locationLoader(module, loader) && SubscriberRegistry.candidate(redefining);
+        if (onlyLocations && faceCallbacks.isEmpty() && !FaceSlotHosts.selectedReader(redefining) && !portSupport && !sidedDispatch && !positioned && !transfer && !subscribers
+                && LocationsCache.matchesEmpty(redefining, name, bytes, index, persisted)) {
             session.checked(redefining, true);
             return null;
         }
@@ -412,7 +489,7 @@ final class CallTraceTransformer implements ClassFileTransformer {
             var reader = new ClassReader(bytes);
             boolean gameInput = locationLoader(module, loader);
             boolean receiver = !onlyLocations || session.receiverEnabled(redefining);
-            if (onlyLocations && scanLocations(reader, gameInput, dedicatedServer, receiver) == Match.EMPTY) {
+            if (onlyLocations && faceCallbacks.isEmpty() && !portSupport && !sidedDispatch && !positioned && !transfer && !subscribers && scanLocations(reader, gameInput, dedicatedServer, receiver) == Match.EMPTY) {
                 // A side-specific negative cannot populate a portable, side-independent index.
                 boolean empty = gameInput && ((receiver && !dedicatedServer) || scanLocations(reader, true, false, true) == Match.EMPTY);
                 session.checked(redefining, receiver || empty);
@@ -427,9 +504,24 @@ final class CallTraceTransformer implements ClassFileTransformer {
                 session.checked(redefining, true);
                 return null;
             }
+            if (gameInput && portSupport) RegistryPortHosts.inspect(redefining, klass, session.generation);
+            if (session.instrumentLocations && gameInput && (positioned || OwnedFaceMembers.isDeviceClass(redefining)))
+                PositionedNodes.inspect(redefining, klass, session.generation);
+            boolean portBatch = gameInput && portSupport && klass.methods.stream().anyMatch(m -> RegistryPortHosts.batch(m.desc));
+            boolean contact = session.instrumentLocations && gameInput && klass.methods.stream().anyMatch(BlockContact::handlesContact)
+                    && BlockContact.modBlock(redefining);
             var rewrite = new Rewrite(name, name.replace('/', '.'), gameInput, receiver, dedicatedServer,
                     session.instrumentCalls, session.instrumentLocations, onlyLocations, (klass.version & 0xffff) < Opcodes.V1_7,
-                    session.generation, session.instrumentCalls ? session.callOwner(redefining) : 0);
+                    session.generation, session.instrumentCalls ? session.callOwner(redefining) : 0, faceCallbacks, portBatch, contact, positioned && gameInput,
+                    gameInput && sidedDispatch ? SidedStateDispatch.producers(klass.methods) : Set.of(),
+                    gameInput && transfer ? FreshTransfer.operations(klass) : Set.of(),
+                    session.instrumentLocations && gameInput ? ServiceDispatch.registries(klass) : Set.of(),
+                    subscribers ? SubscriberRegistry.inspect(redefining, klass, session.generation) : List.of());
+            boolean faceReader = session.instrumentLocations && gameInput && FaceSlotHosts.modClass(redefining)
+                    && FaceSlotHosts.inspect(redefining, klass, session.generation);
+            if (session.instrumentLocations && gameInput && (!faceCallbacks.isEmpty() || receiver && OwnedFaceMembers.isDeviceClass(redefining))
+                    && OwnedFaceMembers.inspect(redefining, klass, session.generation))
+                session.observeFaceMemberOwner(redefining);
             var methodWorkers = planning.get();
             Summary summary = null;
             if (methodWorkers != null && methodWorkers.eligible(klass.methods.size(), bytes.length)) {
@@ -450,9 +542,9 @@ final class CallTraceTransformer implements ClassFileTransformer {
             int requiredLinks = summary.requiredLinks;
             var classHooks = summary.hooks;
             if (!changed) {
-                if (onlyLocations && !matched) {
+                if (onlyLocations && (!matched || faceReader || portSupport || positioned || subscribers)) {
                     session.checked(redefining, receiverComplete);
-                    if (gameInput) rememberEmpty(redefining, bytes);
+                    if (gameInput && !matched && !faceReader && !portSupport && !positioned && !subscribers) rememberEmpty(redefining, bytes);
                 }
                 return null;
             }
@@ -499,7 +591,9 @@ final class CallTraceTransformer implements ClassFileTransformer {
 
     record Rewrite(String name, String className, boolean gameInput, boolean receiver, boolean dedicatedServer,
                    boolean callsEnabled, boolean locationsEnabled, boolean onlyLocations, boolean legacy,
-                   long generation, long callOwner) {
+                   long generation, long callOwner, Set<String> faceCallbacks, boolean portBatch, boolean blockContact, boolean positioned,
+                   Set<String> sideGetters, Set<String> transferOps, Set<ServiceDispatch.Registry> serviceRegistries,
+                   List<SubscriberRules.Guard> subscriberGuards) {
         Summary apply(List<MethodNode> methods, int lane, int lanes) {
             var summary = new Summary();
             for (int index = lane; index < methods.size(); index += lanes) {
@@ -511,6 +605,59 @@ final class CallTraceTransformer implements ClassFileTransformer {
                     continue;
                 }
                 MethodNode result = original;
+                boolean subscribers = !legacy && SubscriberRegistry.instrument(original, subscriberGuards, generation, GATE);
+                if (subscribers) {
+                    summary.matched = true;
+                    summary.receiverOnly = false;
+                    summary.requiredLinks |= AgentLinkage.GATE;
+                    summary.hooks.add("subscriber registry " + className + "." + original.name);
+                }
+                boolean serviceDispatch = !legacy && ServiceDispatch.wrap(name, serviceRegistries, original, generation);
+                if (serviceDispatch) {
+                    summary.matched = true;
+                    summary.receiverOnly = false;
+                    summary.requiredLinks |= AgentLinkage.DISPATCH;
+                    summary.hooks.add("service dispatch " + className + "." + original.name);
+                }
+                boolean fresh = !legacy && transferOps.contains(original.name + original.desc);
+                boolean mint = fresh && original.name.equals("<init>");
+                if (mint) {
+                    FreshTransfer.markReturn(original, name, generation, GATE);
+                    summary.matched = true;
+                    summary.receiverOnly = false;
+                    summary.requiredLinks |= AgentLinkage.GATE;
+                    summary.hooks.add(FRESH_TRANSFER + " " + className + ".<init>");
+                }
+                boolean positionedLoop = positioned && !legacy && RegistryPortLoop.wrapPositions(original, className + "#" + original.name, generation, GATE);
+                if (positionedLoop) {
+                    summary.matched = true;
+                    summary.receiverOnly = false;
+                    summary.requiredLinks |= AgentLinkage.GATE;
+                    summary.hooks.add(POSITIONED_NODE + " " + className + "." + original.name);
+                }
+                boolean sided = !legacy && SidedStateDispatch.wrap(name,original,sideGetters,generation);
+                if (sided) {
+                    summary.matched = true;
+                    summary.receiverOnly = false;
+                    summary.requiredLinks |= AgentLinkage.DISPATCH;
+                    summary.hooks.add(SIDED_STATE_DISPATCH + " " + className + "." + original.name);
+                }
+                boolean portLoop = portBatch && !legacy && RegistryPortLoop.wrap(original, className + "#" + original.name,
+                        generation, GATE);
+                if (portLoop) {
+                    summary.matched = true;
+                    summary.receiverOnly = false;
+                    summary.requiredLinks |= AgentLinkage.GATE;
+                    summary.hooks.add(REGISTRY_PORT + " " + className + "." + original.name);
+                }
+                var entityDispatches = locationsEnabled && gameInput && !legacy ? EntityDispatchLoop.sites(original) : List.<MethodInsnNode>of();
+                if (!entityDispatches.isEmpty()) {
+                    EntityDispatchLoop.wrap(original, entityDispatches, generation);
+                    summary.matched = true;
+                    summary.receiverOnly = false;
+                    summary.requiredLinks |= AgentLinkage.DISPATCH;
+                    summary.hooks.add(DISPATCHED_ENTITY + " " + className + "." + original.name);
+                }
                 if (callsEnabled) {
                     MethodNode calls = instrument(original, callOwner, null, legacy, className, generation);
                     if (calls != null) {
@@ -523,11 +670,24 @@ final class CallTraceTransformer implements ClassFileTransformer {
                         : MethodPlan.EMPTY;
                 summary.matched |= plan.useful();
                 LocationHook hook = plan.hook();
+                if (fresh && !mint) hook = new LocationHook(TRANSFER_WORK);
+                if (positionedLoop && Type.getReturnType(original.desc).equals(Type.VOID_TYPE))
+                    hook = new LocationHook(POSITIONED_BATCH, 0);
+                if (blockContact && BlockContact.handlesContact(original)) hook = new LocationHook(EXPLICIT_BLOCK_OPERATION, 1, 2);
+                if (hook != null && hook.kind == RECEIVER && faceCallbacks.contains(original.name + original.desc))
+                    hook = new LocationHook(FACE_SLOT_COMPONENT);
                 if (!receiver && hook != null && hook.kind == RECEIVER) {
                     summary.receiverComplete = false;
                     hook = null;
                 }
                 boolean dispatch = plan.dispatch() != null;
+                boolean ticker = locationsEnabled && gameInput && !legacy && !name.startsWith("net/minecraft/")
+                        && (receiver || hook != null && hook.kind == HANDLER_BODY) && wrapTickers(result, generation);
+                if (ticker) {
+                    summary.matched = true;
+                    summary.requiredLinks |= AgentLinkage.DISPATCH;
+                    summary.hooks.add(TICKER_TARGET + " " + className + "." + original.name);
+                }
                 if (dispatch) {
                     wrapDispatch(result, plan.dispatch(), generation);
                     summary.requiredLinks |= AgentLinkage.DISPATCH;
@@ -545,7 +705,7 @@ final class CallTraceTransformer implements ClassFileTransformer {
                         summary.receiverComplete = false;
                     }
                 }
-                if (result == original && !dispatch) continue;
+                if (result == original && !dispatch && !ticker && !portLoop && !positionedLoop && !mint && entityDispatches.isEmpty() && !sided && !serviceDispatch && !subscribers) continue;
                 methods.set(index, result);
                 summary.changed = true;
                 summary.changedMethods++;
@@ -570,15 +730,7 @@ final class CallTraceTransformer implements ClassFileTransformer {
                 original.signature, original.exceptions.toArray(String[]::new));
         var visitor = new InstrumentedMethod(original, result, generation, callOwner, hook, legacy, className);
         try {
-            // At ARETURN the verifier can consider a parameter slot an int, TOP, or an
-            // uninitialized object. Follow the original frames before our own locals are added.
-            if (visitor.lookupContext) {
-                visitor.frames = new AnalyzerAdapter(className.replace('.', '/'), original.access,
-                        original.name, original.desc, visitor);
-                original.accept(visitor.frames);
-            } else {
-                original.accept(visitor);
-            }
+            original.accept(visitor);
         } catch (IndexOutOfBoundsException | IllegalArgumentException unsupported) {
             // AdviceAdapter's constructor simulation cannot follow every legal pre-super CFG.
             // The output MethodNode is private to this attempt, so retain the original method.
@@ -638,6 +790,15 @@ final class CallTraceTransformer implements ClassFileTransformer {
             if (name.equals("tickFluid")) return new LocationHook(LocationRecorder.FLUID, 0, 1);
             if (name.equals("doBlockEvent")) return new LocationHook(BLOCK_EVENT, 0);
         }
+        if (owner.equals(PLAYER) && name.equals("doTick") && desc.equals("()V") && (access & Opcodes.ACC_STATIC) == 0)
+            return new LocationHook(PLAYER_TICK);
+        if (owner.equals(BLOCK_CLASS) && name.equals("getDrops") && (access & Opcodes.ACC_STATIC) != 0
+                && (desc.equals("(" + STATE + "L" + SERVER_LEVEL + ";" + POS + BE + ")Ljava/util/List;")
+                    || desc.equals("(" + STATE + "L" + SERVER_LEVEL + ";" + POS + BE + "L" + ENTITY_BASE + ";" + STACK + ")Ljava/util/List;")))
+            return new LocationHook(EXPLICIT_BLOCK_OPERATION, 1, 2);
+        if (owner.equals(CHUNK_HOLDER) && name.equals("broadcastBlockEntityIfNeeded") && (access & Opcodes.ACC_STATIC) == 0
+                && desc.equals("(Ljava/util/List;L" + LEVEL + ";" + POS + STATE + ")V"))
+            return new LocationHook(EXPLICIT_BLOCK_OPERATION, 1, 2);
         if (owner.equals(SERVER_LEVEL) || owner.equals(LEVEL)) {
             if (name.equals("neighborChanged")) return new LocationHook(NEIGHBOR, desc.startsWith("(" + POS) ? 0 : 1);
             if (desc.startsWith("(" + POS) && Set.of("setBlock", "removeBlock", "destroyBlock", "sendBlockUpdated",
@@ -671,10 +832,12 @@ final class CallTraceTransformer implements ClassFileTransformer {
             return new LocationHook(NEIGHBOR_STATE, 0, 1);
         if (owner.equals(FLUID) && name.equals("randomTick"))
             return new LocationHook(RANDOM_FLUID, 0, 1);
-        if (owner.equals("net/neoforged/neoforge/capabilities/BlockCapability")
-                && name.equals("getCapability") && desc.startsWith("(Lnet/minecraft/world/level/Level;" + POS))
+        boolean instance = (access & Opcodes.ACC_STATIC) == 0;
+        if (instance && owner.equals("net/neoforged/neoforge/capabilities/BlockCapability")
+                && name.equals("getCapability") && desc.startsWith("(Lnet/minecraft/world/level/Level;" + POS)
+                && desc.endsWith(")Ljava/lang/Object;"))
             return new LocationHook(CAPABILITY, 0, 1, true);
-        if (owner.equals("net/neoforged/neoforge/capabilities/BlockCapabilityCache")
+        if (instance && owner.equals("net/neoforged/neoforge/capabilities/BlockCapabilityCache")
                 && name.equals("getCapability") && desc.equals("()Ljava/lang/Object;"))
             return new LocationHook(CACHED_CAPABILITY, -1, -1, true);
         if (owner.equals("net/neoforged/neoforge/event/EventHooks")
@@ -688,11 +851,11 @@ final class CallTraceTransformer implements ClassFileTransformer {
                 if (name.equals("fireServerTickPost") || name.equals("onPostServerTick")) return new LocationHook(SERVER_POST);
             }
         }
-        if (owner.equals("net/fabricmc/fabric/impl/lookup/block/BlockApiLookupImpl") && name.equals("find")
-                && desc.startsWith("(Lnet/minecraft/world/level/Level;" + POS) && Type.getReturnType(desc).getSort() == Type.OBJECT)
+        if (instance && owner.equals("net/fabricmc/fabric/impl/lookup/block/BlockApiLookupImpl") && name.equals("find")
+                && desc.startsWith("(Lnet/minecraft/world/level/Level;" + POS) && desc.endsWith(")Ljava/lang/Object;"))
             return new LocationHook(CAPABILITY, 0, 1, true);
-        if (name.equals("getCapability") && desc.startsWith("(Lnet/minecraftforge/common/capabilities/Capability;")
-                && desc.endsWith("Lnet/minecraftforge/common/util/LazyOptional;"))
+        if (instance && name.equals("getCapability") && desc.startsWith("(Lnet/minecraftforge/common/capabilities/Capability;")
+                && desc.endsWith(")Lnet/minecraftforge/common/util/LazyOptional;"))
             return new LocationHook(CAPABILITY_OWNER, 0, Type.getArgumentTypes(desc).length == 2
                     && desc.contains("Lnet/minecraft/core/Direction;") ? 1 : -1, true);
         // The result of orElse/orElseGet can be the caller's fallback, not the capability.
@@ -700,6 +863,10 @@ final class CallTraceTransformer implements ClassFileTransformer {
                 && name.equals("getValue") && desc.equals("()Ljava/lang/Object;"))
             return new LocationHook(OPTIONAL_HANDLER, -1, -1, true);
         if ((access & Opcodes.ACC_STATIC) != 0) {
+            if ((owner.equals("net/neoforged/neoforge/items/ItemHandlerHelper") || owner.equals("net/minecraftforge/items/ItemHandlerHelper"))
+                    && (name.equals("insertItem") || name.equals("insertItemStacked"))
+                    && desc.equals("(L" + owner.substring(0, owner.lastIndexOf('/') + 1) + "IItemHandler;" + STACK + "Z)" + STACK))
+                return new LocationHook(STORAGE_ARGUMENT, 0);
             if (STORAGE.contains(name) || name.equals("insertItemStacked") || name.equals("insertStacking")) {
                 Type[] arguments = Type.getArgumentTypes(desc);
                 int endpoint = -1;
@@ -715,12 +882,28 @@ final class CallTraceTransformer implements ClassFileTransformer {
                     ? new LocationHook(HANDLER_BODY) : null;
         }
         if (desc.startsWith("()") && POSITION_METADATA.contains(name)) return null;
+        if ((owner.startsWith("net/neoforged/neoforge/items/wrapper/") || owner.startsWith("net/minecraftforge/items/wrapper/"))
+                && (owner.endsWith("/InvWrapper") || owner.endsWith("/SidedInvWrapper")) && itemOperation(name, desc))
+            return new LocationHook(STORAGE_WRAPPER);
         if (STORAGE.contains(name) || LocationSymbols.blockEntityPackage(owner)
                 || !owner.startsWith("net/minecraft/") && !owner.startsWith("net/neoforged/")
                     && !owner.startsWith("net/minecraftforge/") && !owner.startsWith("net/fabricmc/"))
             return new LocationHook(STORAGE.contains(name) || !desc.contains("/event/tick/") && !desc.contains("/event/TickEvent$")
                     ? RECEIVER : HANDLER_BODY);
         return null;
+    }
+
+    private static boolean itemOperation(String name, String desc) {
+        return switch (name) {
+            case "getSlots" -> desc.equals("()I");
+            case "getStackInSlot" -> desc.equals("(I)" + STACK);
+            case "insertItem" -> desc.equals("(I" + STACK + "Z)" + STACK);
+            case "extractItem" -> desc.equals("(IIZ)" + STACK);
+            case "setStackInSlot" -> desc.equals("(I" + STACK + ")V");
+            case "getSlotLimit" -> desc.equals("(I)I");
+            case "isItemValid" -> desc.equals("(I" + STACK + ")Z");
+            default -> false;
+        };
     }
 
     private static boolean changesSectionLight(MethodNode method) {
@@ -750,12 +933,13 @@ final class CallTraceTransformer implements ClassFileTransformer {
         private final boolean legacy;
         private final boolean isStatic;
         private final boolean lookupContext;
+        private final boolean timedLookup;
         private final String operation;
         private final boolean namedOperation;
         private final FieldInsnNode tickingTarget;
-        private final int[] savedInputs;
-        private AnalyzerAdapter frames;
+        private int returnReceiver = -1;
         private int tokenSlot;
+        private int captureSlot;
         private int entries;
 
         InstrumentedMethod(MethodNode original, MethodNode result, long generation, long callOwner, LocationHook hook, boolean legacy,
@@ -772,25 +956,8 @@ final class CallTraceTransformer implements ClassFileTransformer {
             this.namedOperation = hook != null && hook.kind != REFLECTED_LISTENER && (hook.kind == RECEIVER || hook.kind >= LEVEL_BLOCK_OPERATION);
             this.operation = namedOperation ? className + "#" + original.name : null;
             this.lookupContext = hook != null && hook.kind == CAPABILITY && hasLookupContext(original.desc);
+            this.timedLookup = hook != null && (hook.kind == CAPABILITY || hook.kind == CACHED_CAPABILITY || hook.kind == CAPABILITY_OWNER);
             this.tickingTarget = hook != null && hook.kind == BLOCK_ENTITY ? tickingTarget(original, className) : null;
-            this.savedInputs = hook != null && hook.onReturn ? returnInputs(original) : new int[0];
-        }
-
-        // A stack-map frame may discard an argument even without a store instruction.
-        // Snapshot exactly the references this return hook consumes.
-        private int[] returnInputs(MethodNode original) {
-            Type[] args = Type.getArgumentTypes(original.desc);
-            int size = isStatic ? 0 : 1;
-            for (Type arg : args) size += arg.getSize();
-            int[] saved = new int[size];
-            Arrays.fill(saved, -1);
-            if (!isStatic) saved[0] = -2;
-            int slot = isStatic ? 0 : 1;
-            for (int i = 0; i < args.length; i++) {
-                if (i == hook.first || i == hook.second || lookupContext && i >= 2) saved[slot] = -2;
-                slot += args[i].getSize();
-            }
-            return saved;
         }
 
         // Read the exact field used by the vanilla ticker, including remapped names.
@@ -813,8 +980,10 @@ final class CallTraceTransformer implements ClassFileTransformer {
         }
 
         private void receiverAndArguments() {
-            if (isStatic) visitInsn(ACONST_NULL);
-            else reference(0, -1);
+            if (hook.kind == EXPLICIT_BLOCK_OPERATION)
+                argument(LocationSymbols.descriptor(callDescriptor).startsWith("(" + STATE) ? 0 : 3);
+            else if (isStatic) visitInsn(ACONST_NULL);
+            else loadThis();
             if (tickingTarget != null) {
                 loadThis();
                 visitFieldInsn(GETFIELD, tickingTarget.owner, tickingTarget.name, tickingTarget.desc);
@@ -824,29 +993,7 @@ final class CallTraceTransformer implements ClassFileTransformer {
 
         private void argument(int index) {
             if (index < 0) visitInsn(ACONST_NULL);
-            else if (savedInputs.length == 0) loadArg(index);
-            else {
-                int slot = isStatic ? 0 : 1;
-                Type[] args = Type.getArgumentTypes(callDescriptor);
-                for (int i = 0; i < index; i++) slot += args[i].getSize();
-                reference(slot, index);
-            }
-        }
-
-        private void reference(int slot, int arg) {
-            if (savedInputs.length != 0 && savedInputs[slot] >= 0) {
-                // NeoForge can resolve state and block entity in place. Keep these
-                // typed values when the verifier still proves the original slot usable.
-                boolean detail = lookupContext && (arg == 2 || arg == 3);
-                Object actual = !detail || frames.locals == null || slot >= frames.locals.size() ? null : frames.locals.get(slot);
-                if (!detail || !Type.getArgumentTypes(callDescriptor)[arg].getInternalName().equals(actual)
-                        && !Opcodes.NULL.equals(actual)) {
-                    loadLocal(savedInputs[slot], Type.getType(Object.class));
-                    return;
-                }
-            }
-            if (arg < 0) loadThis();
-            else loadArg(arg);
+            else loadArg(index);
         }
 
         private void probe(String site, String method, String descriptor) {
@@ -863,11 +1010,11 @@ final class CallTraceTransformer implements ClassFileTransformer {
         @Override
         protected void onMethodEnter() {
             if (++entries != 1) return;
-            for (int slot = 0; slot < savedInputs.length; slot++) {
-                if (savedInputs[slot] != -2) continue;
-                visitVarInsn(ALOAD, slot);
-                savedInputs[slot] = newLocal(Type.getType(Object.class));
-                storeLocal(savedInputs[slot], Type.getType(Object.class));
+            if (hook != null && hook.onReturn && !timedLookup && !isStatic) {
+                // WRAP_TASK and OPTIONAL_HANDLER need the original receiver even if a frame drops slot 0.
+                loadThis();
+                returnReceiver = newLocal(Type.getType(Object.class));
+                storeLocal(returnReceiver, Type.getType(Object.class));
             }
             push(generation);
             if (hook == null) {
@@ -878,6 +1025,16 @@ final class CallTraceTransformer implements ClassFileTransformer {
                 probe("callEnter", "enter", "(JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)J");
             } else if (hook.onReturn) {
                 probe("locationToken", "token", "(J)J");
+                if (timedLookup) {
+                    captureSlot = newLocal(Type.LONG_TYPE);
+                    storeLocal(captureSlot, Type.LONG_TYPE);
+                    push(generation);
+                    push(hook.kind);
+                    receiverAndArguments();
+                    for (int i = 2; i < 5; i++) argument(lookupContext ? i : -1);
+                    probe("locationLookupEnter", "enterLookup",
+                            "(JILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)J");
+                }
             } else {
                 push(hook.kind);
                 // Forward existing object references only. All lookup, clocks and
@@ -901,18 +1058,14 @@ final class CallTraceTransformer implements ClassFileTransformer {
                 if (opcode != ARETURN) return;
                 dup();
                 push(generation);
-                loadLocal(tokenSlot, Type.LONG_TYPE);
+                loadLocal(timedLookup ? captureSlot : tokenSlot, Type.LONG_TYPE);
                 push(hook.kind);
-                receiverAndArguments();
-                if (lookupContext) {
-                    // Existing argument slots can contain state already resolved by the lookup.
-                    argument(2);
-                    argument(3);
-                    argument(4);
-                    probe("locationLookupReturn", "returnedLookup", "(Ljava/lang/Object;JJILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V");
-                } else {
-                    probe("locationReturn", "returned", "(Ljava/lang/Object;JJILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V");
-                }
+                if (returnReceiver < 0) visitInsn(ACONST_NULL);
+                else loadLocal(returnReceiver, Type.getType(Object.class));
+                visitInsn(ACONST_NULL);
+                visitInsn(ACONST_NULL);
+                probe("locationReturn", "returned", "(Ljava/lang/Object;JJILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V");
+                if (timedLookup) exit(false);
             } else if (opcode != ATHROW) {
                 exit(false);
             }
@@ -931,7 +1084,7 @@ final class CallTraceTransformer implements ClassFileTransformer {
 
         @Override
         public void visitMaxs(int maxStack, int maxLocals) {
-            if (entries == 1 && (hook == null || !hook.onReturn)) {
+            if (entries == 1 && (hook == null || !hook.onReturn || timedLookup)) {
                 var end = new Label();
                 // Existing handlers retain priority. Defer every escaping throwable to the original caller.
                 mv.visitTryCatchBlock(start, end, end, null);

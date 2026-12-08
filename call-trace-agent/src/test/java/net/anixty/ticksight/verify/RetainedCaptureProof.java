@@ -113,8 +113,11 @@ final class RetainedCaptureProof {
                 healthy.freeze(); prepared.finishCapture();
                 var report = healthy.result();
                 if (report.cutoff() != null || report.windows().stream().filter(w -> !w.betweenTicks() && !w.partial()).count() != 1
-                        || report.windows().stream().flatMap(w -> w.work().stream()).noneMatch(w -> w.point() != null))
-                    throw new AssertionError("Late locations did not produce a complete mapped tick after cutoff");
+                        || report.windows().stream().flatMap(w -> w.work().stream()).noneMatch(w -> w.point() != null
+                                && "capability lookup".equals(w.operation()))
+                        || report.windows().stream().flatMap(w -> w.work().stream()).filter(w -> w.logicalOwner() != null
+                                && w.point() == null).map(w -> w.logicalOwner().id()).distinct().count() != 2)
+                    throw new AssertionError("Late endpoints did not retain both identities and the timed lookup target after cutoff");
             }
             if (calls) {
                 var healthy = calls(prepared, false);

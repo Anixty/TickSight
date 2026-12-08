@@ -62,9 +62,9 @@ dimensions, without stack sampling or exact calls, and initially shows averages.
 
 | Modifier | Meaning and default | Compatibility |
 | --- | --- | --- |
-| `sample` | Collect stack traces for ticking objects | One recording mode per run |
-| `calls` | Record method counts and timings for ticking objects | Requires the Java agent; one recording mode per run |
-| `locations` | Map server-thread work to observed locations | Requires the Java agent; one recording mode per run |
+| `sample` | Collect server and per-object stack samples | Works with ordinary timings and `locations` |
+| `calls` | Record method counts and timings for ticking objects | Requires the Java agent and a separate recording |
+| `locations` | Map server-thread work to observed locations | Requires the Java agent. Add `sample` to collect stacks in the same recording |
 | `no-new-hooks` | Skip hook installation before recording | Requires `calls` or `locations` and a ready preparation for that mode |
 | `peak` | Initially show each object's largest total time within one server tick; default is average | Every recording mode and scope |
 | `full` | Trace unlimited method repeats (-1) for this run; default is configured repeat limit | Requires explicit calls; keeps every safety budget |
@@ -239,6 +239,9 @@ Build the standalone JAR with `./gradlew :call-trace-agent:collectJar`.
 ### Locations
 
 Open the report from `/ticksight run 5t locations` and select **Heatmap**.
+Use `/ticksight run 10s locations sample` for a heatmap and a **Traces** view in one report.
+An **Individual** row offers a stack trace when the sampler observed that location throughout the stack read.
+A scoped recording includes only samples from a confirmed location in the selection.
 Choose **In server ticks** for entity ticks, block updates and event listeners, or
 **Between-tick tasks** for queued work on the server thread. These windows
 exclude idle time between tasks and work on other threads.
@@ -250,6 +253,18 @@ right-click it and choose **Copy teleport command**. For a chunk-level result,
 lacks usable coordinates. If neither position is known, the report still shows
 the measured time under **Dimension only** or **Unknown**. For a chunk or X/Z
 selection, a chunk that only partly overlaps the selection counts as unresolved.
+
+The Heatmap also lists managers that dispatch callbacks through a type-indexed
+service registry. Each row measures one service instance and operation during
+the recording. Select a manager to visit devices observed during its callbacks.
+The shared time stays in the service row. A scoped recording counts only work
+with a location in the selection.
+
+When a service checks a subscriber registry before starting work, TickSight can
+take a snapshot of the active subscribers on the first observed populated
+dispatch. The viewer shows verified device positions and faces, and indicates
+when the registry could only be read in part. A subscriber can appear here even
+when its callback received no notification during the recording.
 
 ### Reusing a prepared agent
 

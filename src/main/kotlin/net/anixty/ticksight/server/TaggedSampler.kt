@@ -31,6 +31,14 @@ class TaggedSampler(
         }
     }
 
+    internal fun runWithLocations(sampleLocation: () -> Unit) {
+        val worker = Thread.currentThread()
+        while (!worker.isInterrupted) {
+            sampleLocation()
+            waitForNextSample(worker)
+        }
+    }
+
     private fun waitForNextSample(worker: Thread) {
         val started = System.nanoTime()
         var intervalMs = -1.0

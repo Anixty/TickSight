@@ -15,7 +15,9 @@ final class PhaseTrace {
             java.util.Set.of(StackWalker.Option.RETAIN_CLASS_REFERENCE, StackWalker.Option.SHOW_HIDDEN_FRAMES));
 
     record Context(String phase, Name handler, String operation) {}
-    record Slice(Object place, Object previousPlace, Context context, LocationRecorder.Point caller) {}
+    record Slice(LocationRecorder.Point place, LocationRecorder.Point previousPlace, Context context,
+                 LocationRecorder.Point caller, LocationRecorder.LogicalOwner owner,
+                 LocationRecorder.ServiceGroup serviceGroup) {}
 
     static final class Name {
         final Class<?> delegate;

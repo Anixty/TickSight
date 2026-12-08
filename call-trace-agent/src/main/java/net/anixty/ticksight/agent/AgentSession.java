@@ -67,6 +67,7 @@ public final class AgentSession {
     private static final int MAX_WARM_RECEIVER_TYPES = 256;
     private final Thread serverThread = Thread.currentThread();
     private volatile Set<Class<?>> warmReceiverTypes;
+    private final Set<Class<?>> faceMemberOwners = ConcurrentHashMap.newKeySet();
     private final Object promotionLock = new Object();
     private boolean promoting;
     private final Set<Class<?>> receiverOnly = Collections.newSetFromMap(new WeakHashMap<>());
@@ -276,7 +277,7 @@ public final class AgentSession {
                 // Typed receiver owners must reach the byte matcher anyway. Resolving
                 // every parameter on these classes first can load unrelated mod APIs.
                 boolean receiver = onlyLocations && session.receiverEnabled(type);
-                var match = receiver ? CallTraceTransformer.Match.USEFUL : session.transformer.publishedLocations(type);
+                var match = session.transformer.publishedLocations(type);
                 if (match == CallTraceTransformer.Match.EMPTY) {
                     schemaExcluded++;
                     continue;
@@ -385,6 +386,7 @@ public final class AgentSession {
                 session.preparingRetries = null;
             }
             session.warmReceiverTypes = null;
+            session.faceMemberOwners.clear();
             session.transformer.flushCache();
         }
     }
@@ -400,11 +402,24 @@ public final class AgentSession {
         if (!observed.contains(type)) observed.add(type);
     }
 
+    void observeFaceMemberOwner(Class<?> type) {
+        if (warmReceiverTypes != null && faceMemberOwners.size() < MAX_WARM_RECEIVER_TYPES)
+            faceMemberOwners.add(type);
+    }
+
     private void prepareObservedReceivers(AgentWork work, AgentWork.Stage mainQueue) {
         // Detach before taking the snapshot. A return already in flight can safely
         // miss this optional warmup; recording still promotes at the actual first bind.
         Set<Class<?>> observed = warmReceiverTypes;
         warmReceiverTypes = null;
+        // Resolve just the verified member types after the JVM transformer has returned.
+        // Their interface implementations can be inherited from a superclass.
+        for (Class<?> parent : faceMemberOwners) {
+            for (var member : OwnedFaceMembers.members(parent, generation)) {
+                if (observed.size() < MAX_WARM_RECEIVER_TYPES) observed.add(member.type());
+            }
+        }
+        faceMemberOwners.clear();
         var owners = new java.util.LinkedHashSet<Class<?>>();
         for (Class<?> type : observed) addReceiverOwners(type, owners);
         owners.removeIf(owner -> receiverReady.contains(owner) || !transformer.eligible(owner)
@@ -1006,7 +1021,7 @@ public final class AgentSession {
                     continue;
                 }
             }
-            var match = receiverEnabled(type) ? CallTraceTransformer.Match.USEFUL : transformer.publishedLocations(type);
+            var match = transformer.publishedLocations(type);
             transformer.linkage.prepare(type.getModule());
             if (match == CallTraceTransformer.Match.EMPTY
                     || instrumentCalls && !instrumentLocations && CallsSchema.match(type) == CallsSchema.Match.EMPTY

@@ -91,3 +91,12 @@ tasks.register('collectJar', Copy) {
     from(tasks.named('shadowJar').flatMap { it.archiveFile })
     into(rootProject.layout.buildDirectory.dir('libs'))
 }
+
+def serviceCaptureRegression = tasks.register('verifyServiceCapture', JavaExec) {
+    dependsOn 'regressionTestClasses', 'shadowJar'
+    classpath = sourceSets.regressionTest.runtimeClasspath - sourceSets.main.output
+    mainClass = 'net.anixty.ticksight.verify.ServiceCaptureRegression'
+    maxHeapSize = '128m'
+    doFirst { jvmArgs '-Xverify:all', "-javaagent:${tasks.shadowJar.archiveFile.get().asFile}" }
+}
+tasks.named('check') { dependsOn serviceCaptureRegression }

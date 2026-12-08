@@ -77,7 +77,8 @@ data class ProfilingData(
             // Native location rows always have a history. Combine measurements from the same
             // server tick before computing a peak, and count that tick only once for averages.
             val representative = first.copy(entityId = null, entityUuid = null, locationDetail = null,
-                locationKind = "mapped_position", tickHistory = null, callTargetId = null)
+                locationKind = if (first.locationAttribution == "host") first.locationKind else "mapped_position",
+                tickHistory = null, callTargetId = null)
             if (entries.size == 1) representative else {
                 val byTick = Int2LongOpenHashMap()
                 for (entry in entries) {
@@ -88,12 +89,20 @@ data class ProfilingData(
                 }
                 val hasCaller = entries.any { it.locationAttribution == "caller" }
                 val callerOnly = hasCaller && entries.all { it.locationAttribution == "caller" }
+                val hasHost = entries.any { it.locationAttribution == "host" }
+                val hostOnly = hasHost && entries.all { it.locationAttribution == "host" }
                 representative.copy(type = if (entries.all { it.type == first.type }) first.type else "Mapped work",
-                    locationAttribution = if (callerOnly) "caller" else null,
+                    locationAttribution = if (callerOnly) "caller" else if (hostOnly) "host" else null,
                     locationTargetDimension = first.locationTargetDimension?.takeIf { target ->
                         callerOnly && entries.all { it.locationTargetDimension == target }
                     },
-                    locationKind = if (hasCaller && !callerOnly) "mapped_position_with_call_source" else "mapped_position",
+                    locationKind = when {
+                        hasHost && !hostOnly -> "mapped_position_with_host"
+                        hostOnly && entries.all { it.locationKind == first.locationKind } -> first.locationKind
+                        hostOnly -> "mapped_context"
+                        hasCaller && !callerOnly -> "mapped_position_with_call_source"
+                        else -> "mapped_position"
+                    },
                     rate = byTick.values.sumOf { it.toDouble() } / byTick.size, ticks = byTick.size,
                     peak = byTick.values.maxOrNull() ?: 0)
             }
@@ -186,7 +195,10 @@ data class ProfilingData(
         val side: String? = null,
         val block: String? = null,
         val blockEntity: String? = null,
-        val entity: String? = null
+        val entity: String? = null,
+        val component: String? = null,
+        val item: String? = null,
+        val portKey: String? = null
     )
 
     @Serializable

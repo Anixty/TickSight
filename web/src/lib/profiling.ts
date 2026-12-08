@@ -1,7 +1,12 @@
 import type { MapSource } from './heatmap';
-import type { CallTrace, Entry, InstanceEntry, LocationCoverage, LocationHandler, Profile, TickHistory, TickTiming } from './types';
+import type { CallTrace, Diagnostics, Entry, InstanceEntry, LocationCoverage, LocationHandler, Profile, TickHistory, TickTiming, Trace } from './types';
 
 export type MapPeriod = 'all' | 'tick' | 'between';
+
+export function hasSampleView(profile: Profile, diagnostics: Diagnostics) {
+  if (profile.callTrace || !profile.traces) return false;
+  return !profile.locations || profile.traces.count > 0 || (diagnostics.recording?.samplingIntervalNanos ?? 0) > 0;
+}
 
 export function readMapPeriod(params: URLSearchParams, fallback: MapPeriod = 'all'): MapPeriod {
   const value = params.get('period');
@@ -16,7 +21,7 @@ export interface EntryGroup {
 }
 
 export function summarizeLocationCoverage(covers: readonly (readonly LocationCoverage[])[], tick: number, completeOnly = false) {
-  const sum = { count: 0, partial: 0, elapsed: 0, exact: 0, chunk: 0, world: 0, unknown: 0, outside: 0, caller: 0 };
+  const sum = { count: 0, partial: 0, elapsed: 0, exact: 0, chunk: 0, world: 0, unknown: 0, outside: 0, caller: 0, host: 0, context: 0 };
   for (const windows of covers) for (const row of windows) {
     if (tick && row.tick !== tick) continue;
     if (row.partial) {
@@ -30,10 +35,12 @@ export function summarizeLocationCoverage(covers: readonly (readonly LocationCov
     sum.world += row.worldNanos;
     sum.unknown += row.unknownNanos;
     sum.caller += row.callerNanos ?? 0;
+    sum.host += row.hostNanos ?? 0;
+    sum.context += row.contextNanos ?? 0;
     sum.outside += row.outsideNanos;
   }
-  // Caller time remains part of world/unknown target evidence. It has one position on the map.
-  return { ...sum, mapped: sum.exact + sum.chunk + sum.caller, unmapped: sum.world + sum.unknown - sum.caller };
+  // A mapped source or host is still counted under the target's world/unknown coverage.
+  return { ...sum, mapped: sum.exact + sum.chunk + sum.caller + sum.host, unmapped: sum.world + sum.unknown - sum.caller - sum.host };
 }
 
 export function locationEntryKey(entry: Entry, source: InstanceEntry['source']) {
@@ -41,11 +48,12 @@ export function locationEntryKey(entry: Entry, source: InstanceEntry['source']) 
   const detail = entry.locationDetail;
   return JSON.stringify([source, entry.type, entry.locationKind, entry.locationAttribution, entry.locationTargetDimension,
     entry.entityId, entry.entityUuid, x, y, z,
-    detail ? [detail.api, detail.side, detail.block, detail.blockEntity, detail.entity] : null]);
+    detail ? [detail.api, detail.side, detail.block, detail.blockEntity, detail.entity, detail.component, detail.item, detail.portKey] : null]);
 }
 
 const locationKey = ({ x, y, z }: Entry['position']) => `${x},${y},${z}`;
 export const isCapability = (entry: Entry) => entry.locationKind === 'capability' || entry.locationKind === 'entity_capability';
+export const locationOperationLabel = (entry: Entry) => entry.locationKind === 'inventory' ? 'Inventory operation' : undefined;
 export function tickOperation(kind?: string) {
   switch (kind) {
     case 'block_entity': return 'Block entity';
@@ -75,19 +83,34 @@ export function colocatedBlockEntities(groups: EntryGroup[]) {
   return byDimension;
 }
 
-export function callSourceLabel(entry: Entry) {
+export function mapAttributionLabel(entry: Entry) {
+  if (entry.locationAttribution === 'host') {
+    if (entry.locationKind === 'dispatched_entity') return 'Entity processed by callback';
+    if (entry.locationKind === 'positioned_node') return 'Network node in this iteration';
+    if (entry.locationKind === 'prepared_transfer_source') return 'Node that prepared this transfer';
+    if (entry.locationKind === 'sided_state_source') return entry.locationDetail?.side
+      ? `Component state · Side ${entry.locationDetail.side}` : 'Component state';
+    if (entry.locationKind === 'block_member_host') return 'Device handler';
+    const role = entry.locationKind === 'registry_port_host' ? 'Network port' : 'Face-slot host';
+    return entry.locationDetail?.side ? `${role} · Side ${entry.locationDetail.side}` : role;
+  }
   if (entry.locationAttribution !== 'caller') return;
   return entry.locationTargetDimension ? `Call source (target dimension ${entry.locationTargetDimension})` : 'Call source';
 }
 
 export function describeLocation(entry: Entry, others?: Map<string, string | null>, showPhase = true) {
   const work = [
-    callSourceLabel(entry),
+    mapAttributionLabel(entry),
+    !isCapability(entry) && entry.locationDetail?.block && entry.locationDetail.block !== entry.type && `Block ${entry.locationDetail.block}`,
+    entry.locationKind === 'registry_port_host' && entry.locationDetail?.portKey && `Port type ${entry.locationDetail.portKey}`,
+    entry.locationAttribution === 'host' && entry.locationDetail?.item && `Associated item ${entry.locationDetail.item}`,
+    entry.locationAttribution === 'host' && entry.locationDetail?.component && `Component ${entry.locationDetail.component}`,
+    locationOperationLabel(entry),
     entry.locationOperation,
     entry.locationHandler,
     showPhase && entry.locationPhase && locationPhaseLabel(entry.locationPhase)
   ].filter((value): value is string => !!value);
-  if (!isCapability(entry) || entry.locationAttribution === 'caller') return { title: entry.type, details: work.length ? work : noLocationDetails };
+  if (!isCapability(entry) || entry.locationAttribution) return { title: entry.type, details: work.length ? work : noLocationDetails };
   const detail = entry.locationDetail;
   const nearby = !detail && entry.locationKind === 'capability' ? others?.get(locationKey(entry.position)) : null;
   const details = [
@@ -145,6 +168,21 @@ export function mappedHandlerEntries(handlers: readonly LocationHandler[], ticks
 
 // Stock location histories are dense or strictly increasing. Only imported sparse
 // histories with a repeated or out-of-order tick need a new array.
+function mergeSamples(a?: Trace | null, b?: Trace | null): Trace | undefined {
+  if (!a?.count) return b ?? undefined;
+  if (!b?.count) return a;
+  const same = a.className === b.className && a.methodName === b.methodName;
+  // Keep distinct observed roots as siblings. An empty class name marks the synthetic root.
+  const branches = (tree: Trace) => same || (!tree.className && tree.methodName === 'Samples') ? tree.children : [tree];
+  const children = new Map<string, Trace>();
+  for (const tree of [a, b]) for (const child of branches(tree)) {
+    const key = JSON.stringify([child.className, child.methodName]);
+    children.set(key, mergeSamples(children.get(key), child)!);
+  }
+  return { className: same ? a.className : '', methodName: same ? a.methodName : 'Samples',
+    count: a.count + b.count, children: [...children.values()] };
+}
+
 const canonicalHistories = new WeakMap<TickHistory, TickHistory>();
 function locationHistory(history: TickHistory): TickHistory {
   const ticks = history.ticks;
@@ -155,22 +193,26 @@ function locationHistory(history: TickHistory): TickHistory {
     canonicalHistories.set(history, history);
     return history;
   }
-  const sums = new Map<number, { time: number; calls: number }>();
+  const sums = new Map<number, { time: number; calls: number; trace?: Trace }>();
   for (let i = 0; i < history.times.length; i++) {
     const tick = ticks[i] ?? history.firstTick + i;
     const count = history.calls?.[i] ?? 1;
     const sum = sums.get(tick);
-    if (sum) { sum.time += history.times[i]; sum.calls += count; }
-    else sums.set(tick, { time: history.times[i], calls: count });
+    if (sum) {
+      sum.time += history.times[i]; sum.calls += count;
+      sum.trace = mergeSamples(sum.trace, history.traces?.[i]);
+    } else sums.set(tick, { time: history.times[i], calls: count, trace: history.traces?.[i] ?? undefined });
   }
   const ordered = [...sums.keys()].sort((a, b) => a - b);
   const calls: Record<number, number> = {};
+  const traces: Record<number, Trace> = {};
   const times = ordered.map((tick, slot) => {
     const sum = sums.get(tick)!;
     if (sum.calls !== 1) calls[slot] = sum.calls;
+    if (sum.trace?.count) traces[slot] = sum.trace;
     return sum.time;
   });
-  const fixed = { firstTick: ordered[0] ?? history.firstTick, ticks: ordered, times, calls };
+  const fixed = { firstTick: ordered[0] ?? history.firstTick, ticks: ordered, times, calls, traces };
   canonicalHistories.set(history, fixed);
   canonicalHistories.set(fixed, fixed);
   return fixed;
@@ -201,11 +243,14 @@ function combineHistories(left: TickHistory, right: TickHistory) {
   right = locationHistory(right);
   const ticks: number[] = [], times: number[] = [];
   const calls: Record<number, number> = {};
+  const traces: Record<number, Trace> = {};
   let a = 0, b = 0, peak = 0;
   while (a < left.times.length || b < right.times.length) {
     const at = a < left.times.length ? left.ticks?.[a] ?? left.firstTick + a : Infinity;
     const bt = b < right.times.length ? right.ticks?.[b] ?? right.firstTick + b : Infinity;
     let time = 0, count = 0;
+    const trace = mergeSamples(at <= bt ? left.traces?.[a] : undefined, bt <= at ? right.traces?.[b] : undefined);
+    if (trace?.count) traces[ticks.length] = trace;
     if (at <= bt) { time += left.times[a]; count += left.calls?.[a] ?? 1; a++; }
     if (bt <= at) { time += right.times[b]; count += right.calls?.[b] ?? 1; b++; }
     if (count !== 1) calls[ticks.length] = count;
@@ -213,7 +258,7 @@ function combineHistories(left: TickHistory, right: TickHistory) {
     times.push(time);
     peak = Math.max(peak, time);
   }
-  const history = { firstTick: ticks[0] ?? Math.min(left.firstTick, right.firstTick), times, ticks, calls };
+  const history = { firstTick: ticks[0] ?? Math.min(left.firstTick, right.firstTick), times, ticks, calls, traces };
   return { history, peak };
 }
 
@@ -234,11 +279,12 @@ export function combineMapPeriods(ticks: EntryGroup[], between: EntryGroup[]): E
       const key = locationEntryKey(entry, entry.source), existing = byKey.get(key);
       if (!existing) { byKey.set(key, entry); continue; }
       const merged = existing.tickHistory && entry.tickHistory ? combineHistories(existing.tickHistory, entry.tickHistory) : undefined;
-      byKey.set(key, { ...existing, rate: existing.rate + entry.rate,
+      byKey.set(key, { ...existing, rate: existing.rate + entry.rate, traces: mergeSamples(existing.traces, entry.traces),
         peak: merged?.peak ?? Math.max(existing.peak, entry.peak),
         ticks: merged?.history.times.length ?? existing.ticks + entry.ticks, tickHistory: merged?.history });
     }
-    return { name, rate: inTick.rate + betweenTick.rate, entries: [...byKey.values()].sort((a, b) => b.rate - a.rate) };
+    const entries = [...byKey.values()].sort((a, b) => b.rate - a.rate).map((entry, index) => ({ ...entry, index }));
+    return { name, rate: inTick.rate + betweenTick.rate, entries };
   }).sort((a, b) => b.rate - a.rate);
 }
 
@@ -383,8 +429,11 @@ function modeParams(mode: ValueMode, tick: number) {
   return params;
 }
 
-export function individualUrl(base: string, mode: ValueMode, tick: number) {
-  return `${base}?${modeParams(mode, tick)}`;
+export function individualUrl(base: string, mode: ValueMode, tick: number, period?: MapPeriod, work?: string | null) {
+  const params = modeParams(mode, tick);
+  if (period) params.set('period', period);
+  if (work) params.set('work', work);
+  return `${base}?${params}`;
 }
 
 export function instanceTraceUrl(
@@ -392,12 +441,16 @@ export function instanceTraceUrl(
   dimension: string,
   entry: InstanceEntry,
   mode: ValueMode,
-  tick: number
+  tick: number,
+  period?: MapPeriod,
+  work?: string | null
 ) {
   const params = modeParams(mode, tick);
   params.set('dimension', dimension);
   params.set('source', entry.source);
   params.set('index', String(entry.index));
+  if (period) params.set('period', period);
+  if (work) params.set('work', work);
   return `${base}/traces?${params}`;
 }
 

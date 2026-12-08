@@ -6,11 +6,16 @@
   import FlameGraph from '$lib/FlameGraph.svelte';
   import { traceFlameTree } from '$lib/flamegraph';
   import {
+    describeLocation,
     individualUrl,
     instanceTiming,
     instanceTraceUrl,
     peakTick,
     readMode,
+    readMapPeriod,
+    handlerInPeriod,
+    locationHandlerKey,
+    mappedHandlerEntries,
     readTick,
     type ValueMode
   } from '$lib/profiling';
@@ -26,12 +31,19 @@
   $: source = params.get('source');
   $: index = params.get('index');
   $: hasInstance = params.has('dimension') || params.has('source') || params.has('index');
+  $: period = data.profile.locations ? readMapPeriod(params, 'tick') : undefined;
+  $: work = period ? params.get('work') : null;
+  $: groups = period && work
+    ? mappedHandlerEntries((data.profile.locations?.phases?.handlers ?? []).filter(h =>
+        handlerInPeriod(h, period) && (work === '*' || locationHandlerKey(h) === work)), data.profile.ticks)
+    : period === 'all' ? data.getAllEntries() : period === 'between' ? data.betweenEntries : data.entries;
   $: selected = index !== null && /^\d+$/.test(index)
-    ? data.entries.find((group) => group.name === dimension)?.entries.find(
+    ? groups.find((group) => group.name === dimension)?.entries.find(
       (entry) => entry.source === source && entry.index === Number(index)
     )
     : undefined;
   $: hasHistory = !!selected?.tickHistory?.times.length;
+  $: location = data.profile.locations && selected ? describeLocation(selected, undefined, true) : undefined;
   $: mode = hasHistory ? readMode(params.get('mode'), data.profile.peakMode) : 'average';
   $: peak = mode === 'peak' && selected ? peakTick(selected) : undefined;
   $: tick = mode === 'peak' ? peak?.tick ?? 1 : readTick(params.get('tick'), data.timelineTicks);
@@ -45,7 +57,7 @@
 
   function changeValues(event: CustomEvent<{ mode: ValueMode; tick: number }>) {
     if (!selected) return;
-    goto(instanceTraceUrl(basePath, dimension, selected, event.detail.mode, event.detail.tick), {
+    goto(instanceTraceUrl(basePath, dimension, selected, event.detail.mode, event.detail.tick, period, work), {
       keepFocus: true,
       noScroll: true,
       replaceState: true
@@ -59,14 +71,15 @@
   {#if selected}
     <div class="flex flex-wrap items-start justify-between gap-3 py-2">
       <div>
-        <h1 class="text-lg font-semibold">{selected.type}</h1>
+        <h1 class="text-lg font-semibold">{location?.title ?? selected.type}</h1>
         <p class="text-neutral-300">
           {dimension} · ({selected.position.x}, {selected.position.y}, {selected.position.z})
           {#if selected.entityId != null} · Entity {selected.entityId}{/if}
         </p>
+        {#if location?.details.length}<p class="break-words text-neutral-300">{location.details.join(' · ')}</p>{/if}
       </div>
       <div class="flex flex-wrap gap-3">
-        <a class="text-blue-400" href={individualUrl(basePath, mode, tick)}>Back to Individual</a>
+        <a class="text-blue-400" href={individualUrl(basePath, mode, tick, period, work)}>Back to Individual</a>
         <a class="text-blue-400" href={`${basePath}/traces`}>All server traces</a>
       </div>
     </div>
@@ -88,7 +101,7 @@
 
 {#if hasInstance && !selected}
   <p class="py-2">Instance not found in this profile.</p>
-  <a class="text-blue-400" href={individualUrl(basePath, mode, tick)}>Back to Individual</a>
+  <a class="text-blue-400" href={individualUrl(basePath, mode, tick, period, work)}>Back to Individual</a>
 {:else if hasInstance && mode !== 'average' && data.timelineTicks === 0}
   <p class="py-2">Per-tick stacks require a report with tick history.</p>
   {#if selected?.traces?.count}
@@ -97,7 +110,8 @@
 {:else if hasInstance && mode === 'tick' && !timing}
   <p class="py-2">This instance did not run during tick {tick}.</p>
 {:else if traces && traces.count > 0}
-  {#key `${$page.params.id ?? ''}/${dimension}/${source}/${index}/${mode}/${tick}`}
+  {#if data.profile.locations}<p class="py-2 text-neutral-300">{traces.count} stack {traces.count === 1 ? 'sample' : 'samples'}</p>{/if}
+  {#key `${$page.params.id ?? ''}/${dimension}/${source}/${period}/${work}/${index}/${mode}/${tick}`}
     {#if view === 'flame' && flameTree}
       <FlameGraph tree={flameTree} id="traces-flame" />
     {:else}
@@ -106,7 +120,9 @@
   {/key}
 {:else}
   <p class="py-2">No stack samples were captured {hasInstance && mode !== 'average' ? 'for this tick' : 'for this selection'}.</p>
-  {#if !data.profile.traces?.count}
+  {#if data.profile.locations && (data.diagnostics.recording?.samplingIntervalNanos ?? 0) > 0 && !data.profile.traces?.count}
+    <p class="text-neutral-300">Sampling was enabled during this recording.</p>
+  {:else if !data.profile.traces?.count}
     <p class="text-neutral-300">Enable the sampler when recording a new profile to collect stacks.</p>
   {:else}
     <p class="text-neutral-300">

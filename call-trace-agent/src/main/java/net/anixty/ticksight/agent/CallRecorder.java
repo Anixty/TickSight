@@ -78,7 +78,7 @@ public final class CallRecorder {
     }
 
     public static boolean isInstalled() { return !AgentSession.jvmShuttingDown() && AgentSession.supported(); }
-    public static int apiVersion() { return 26; }
+    public static int apiVersion() { return 30; }
     public static void beginJvmShutdown() { AgentSession.beginJvmShutdown(); }
 
     public void use(PreparedAgent agent) {

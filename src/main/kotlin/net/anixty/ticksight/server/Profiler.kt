@@ -763,9 +763,13 @@ class Profiler {
         }
 
         if (current.sample) {
-            val sampler = TaggedSampler(Thread.currentThread(), current.serverTraces,
+            val serverThread = Thread.currentThread()
+            val sampler = TaggedSampler(serverThread, current.serverTraces,
                 current.area != null || current.target !== ProfileTarget.AllObjects)
-            current.sampler = thread(isDaemon = true, name = "TickSight sampler", block = sampler::run)
+            val locationProfile = current.locations
+            val collect: () -> Unit = if (locationProfile == null) sampler::run
+                else ({ sampler.runWithLocations { locationProfile.sample(serverThread, current.serverTraces) } })
+            current.sampler = thread(isDaemon = true, name = "TickSight sampler", block = collect)
         }
 
         val durMs = current.duration.estimatedMillis

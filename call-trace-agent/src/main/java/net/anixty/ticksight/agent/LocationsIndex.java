@@ -47,7 +47,10 @@ public final class LocationsIndex {
 
     static String rulesHash() throws IOException {
         var hash = digest();
-        for (Class<?> rules : new Class<?>[]{CallTraceTransformer.class, ListenerRelay.class, LocationSymbols.class, SpatialContracts.class}) {
+        for (Class<?> rules : new Class<?>[]{CallTraceTransformer.class, ListenerRelay.class, LocationSymbols.class, SpatialContracts.class,
+                FaceSlotHosts.class, OwnedFaceMembers.class, EntityDispatchLoop.class, RegistryPortHosts.class, RegistryPortLoop.class,
+                BlockContact.class, SidedStateDispatch.class, PositionedNodes.class, FreshTransfer.class,
+                ServiceDispatch.class, SubscriberRules.class, SubscriberRegistry.class}) {
             try (var in = rules.getResourceAsStream(rules.getSimpleName() + ".class")) {
                 if (in == null) throw new IOException("Missing rule class " + rules.getName());
                 update(hash, in);

@@ -19,6 +19,8 @@ export interface LocationCoverage {
   worldNanos: number;
   unknownNanos: number;
   callerNanos?: number;
+  hostNanos?: number;
+  contextNanos?: number;
   outsideNanos: number;
   partial: boolean;
 }
@@ -29,6 +31,33 @@ export interface LateClassCoverage {
   overflow: number;
   pendingAtStart?: number;
   deferred?: boolean;
+}
+
+export interface DispatchAnchor extends Position {
+  dimension: string;
+}
+
+export interface SubscriberDevice extends DispatchAnchor {
+  label: string;
+  side?: string | null;
+  recipients: number;
+}
+
+export interface DispatchGroup {
+  id: number;
+  type: string;
+  serviceId: number;
+  serviceType: string;
+  operation: string;
+  totalNanos: number;
+  unresolvedNanos: number;
+  subscribers?: { complete: boolean; observedRecipients?: number | null; devices: SubscriberDevice[] } | null;
+}
+
+export interface DispatchManager {
+  id: number;
+  anchors: DispatchAnchor[];
+  anchorsTruncated?: boolean;
 }
 
 export interface LocationsReport {
@@ -42,6 +71,14 @@ export interface LocationsReport {
   uninstrumentedReceiverTypes?: number;
   cutoff?: string;
   memoryCutoff?: { reservedBytes: number; requestedBytes: number; limitBytes: number };
+  logicalOwners?: {
+    id: number; type: string; targetDimension?: string | null; contextDimension?: string | null; hostDimension?: string | null;
+    betweenTicks: boolean; ticks: LocationCoverage[];
+  }[];
+  logicalOwnerOverflow?: boolean;
+  dispatchGroups?: DispatchGroup[];
+  dispatchManagers?: DispatchManager[];
+  dispatchGroupOverflow?: boolean;
   queuedFrom?: { tick: number; betweenTicks: boolean; dimension: string; x: number; y: number; z: number; tasks: number }[];
   lateClasses?: LateClassCoverage;
   phases?: {
@@ -204,7 +241,7 @@ export interface Entry {
   peak: number;
   tickHistory?: TickHistory;
   locationKind?: string;
-  locationAttribution?: 'caller';
+  locationAttribution?: 'caller' | 'host';
   locationTargetDimension?: string;
   locationOperation?: string;
   locationHandler?: string;
@@ -215,6 +252,9 @@ export interface Entry {
     side?: string;
     block?: string;
     blockEntity?: string;
+    component?: string;
+    item?: string;
+    portKey?: string;
     entity?: string;
   };
 }

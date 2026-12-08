@@ -132,6 +132,22 @@ public final class AgentBytecodeRegression {
             full.visitVarInsn(ASTORE, 3 + i);
         }
         full.visitVarInsn(ALOAD, 2); full.visitInsn(ARETURN); end(full);
+        var maybe = writer.visitMethod(ACC_PUBLIC, "getCapability",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Ljava/lang/RuntimeException;)Ljava/lang/Object;",
+                null, null);
+        maybe.visitCode();
+        Label absent = new Label();
+        maybe.visitVarInsn(ALOAD, 3); maybe.visitJumpInsn(IFNULL, absent);
+        maybe.visitVarInsn(ALOAD, 3); maybe.visitInsn(ATHROW);
+        maybe.visitLabel(absent); maybe.visitFrame(F_SAME, 0, null, 0, null);
+        maybe.visitInsn(ACONST_NULL); maybe.visitInsn(ARETURN); end(maybe);
+        var primitive = writer.visitMethod(ACC_PUBLIC, "getCapability",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Z)I", null, null);
+        primitive.visitCode(); primitive.visitInsn(ICONST_1); primitive.visitInsn(IRETURN); end(primitive);
+        var helper = writer.visitMethod(ACC_STATIC | ACC_PUBLIC, "getCapability",
+                "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Ljava/lang/String;)Ljava/lang/Object;",
+                null, null);
+        helper.visitCode(); helper.visitVarInsn(ALOAD, 1); helper.visitInsn(ARETURN); end(helper);
         return loader.define(writer);
     }
 
@@ -152,6 +168,18 @@ public final class AgentBytecodeRegression {
         return count[0];
     }
 
+    private static Class<?> capabilityCache(Loader loader) {
+        String owner = "net/neoforged/neoforge/capabilities/BlockCapabilityCache";
+        var writer = type(owner);
+        writer.visitField(ACC_PUBLIC, "query", "Ljava/util/function/Supplier;", null, null).visitEnd();
+        var method = writer.visitMethod(ACC_PUBLIC, "getCapability", "()Ljava/lang/Object;", null, null);
+        method.visitCode(); method.visitVarInsn(ALOAD, 0);
+        method.visitFieldInsn(GETFIELD, owner, "query", "Ljava/util/function/Supplier;");
+        method.visitMethodInsn(INVOKEINTERFACE, "java/util/function/Supplier", "get", "()Ljava/lang/Object;", true);
+        method.visitInsn(ARETURN); end(method);
+        return loader.define(writer);
+    }
+
     private static Class<?> lateEndpoint(Loader loader, String name, boolean eventHandler) {
         var writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
         String parent = "net/minecraft/core/BlockPos";
@@ -167,6 +195,48 @@ public final class AgentBytecodeRegression {
             event.visitCode(); event.visitInsn(RETURN); end(event);
         }
         return loader.define(writer);
+    }
+
+    private static java.lang.reflect.Method tickerCaller(Loader game) {
+        String owner = "net/minecraft/world/level/block/entity/BlockEntityTicker";
+        String args = "Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;"
+                + "Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/BlockEntity;";
+        var iface = new ClassWriter(0);
+        iface.visit(V17, ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT, owner, null, "java/lang/Object", null);
+        iface.visitMethod(ACC_PUBLIC | ACC_ABSTRACT, "tick", "(" + args + ")V", null, null).visitEnd();
+        game.define(iface);
+        var caller = type("fixture/verified/TickerDispatch");
+        var method = caller.visitMethod(ACC_PUBLIC | ACC_STATIC, "accelerate",
+                "(Lfixture/event/tick/Notice;L" + owner + ";" + args + ")V", null, null);
+        method.visitCode();
+        for (int i = 1; i <= 5; i++) method.visitVarInsn(ALOAD, i);
+        method.visitMethodInsn(INVOKEINTERFACE, owner, "tick", "(" + args + ")V", true);
+        method.visitInsn(RETURN);
+        end(method);
+        return game.define(caller).getDeclaredMethods()[0];
+    }
+
+    private static java.lang.reflect.Method dropQuery(Loader game) {
+        var caller = type("net/minecraft/world/level/block/Block");
+        var method = caller.visitMethod(ACC_PUBLIC | ACC_STATIC, "getDrops", "(Lnet/minecraft/world/level/block/state/BlockState;"
+                + "Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;"
+                + "Lnet/minecraft/world/level/block/entity/BlockEntity;)Ljava/util/List;", null, null);
+        method.visitCode();
+        method.visitInsn(ACONST_NULL);
+        method.visitInsn(ARETURN);
+        end(method);
+        return game.define(caller).getDeclaredMethods()[0];
+    }
+
+    private static java.lang.reflect.Method broadcast(Loader game) {
+        var caller = type("net/minecraft/server/level/ChunkHolder");
+        var method = caller.visitMethod(ACC_PUBLIC, "broadcastBlockEntityIfNeeded", "(Ljava/util/List;"
+                + "Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V",
+                null, null);
+        method.visitCode();
+        method.visitInsn(RETURN);
+        end(method);
+        return game.define(caller).getDeclaredMethods()[0];
     }
 
     public static void main(String[] args) throws Exception {
@@ -186,12 +256,46 @@ public final class AgentBytecodeRegression {
         var simple = cap.getClass().getMethod("getCapability", levelType, posType);
         var chop = cap.getClass().getMethod("getCapability", levelType, posType, int.class);
         var full = cap.getClass().getMethod("getCapability", levelType, posType, stateType, blockEntityType, Object.class);
+        var maybe = cap.getClass().getMethod("getCapability", levelType, posType, RuntimeException.class);
+        var primitive = cap.getClass().getMethod("getCapability", levelType, posType, boolean.class);
+        var helper = cap.getClass().getMethod("getCapability", levelType, posType, String.class);
+        Object cache = capabilityCache(game).getConstructor().newInstance();
+        var cached = cache.getClass().getMethod("getCapability");
+        cache.getClass().getField("query").set(cache, (java.util.function.Supplier<Object>) () -> {
+            try { return simple.invoke(cap, level, pos); }
+            catch (ReflectiveOperationException error) { throw new AssertionError(error); }
+        });
+        var stateAtEntry = stateType.getConstructor().newInstance();
+        var entityAtEntry = blockEntityType.getConstructor().newInstance();
+        var serverLevel = game.define(type("net/minecraft/server/level/ServerLevel")).getConstructor().newInstance();
+        var drops = dropQuery(game);
+        var send = broadcast(game);
+        var holder = send.getDeclaringClass().getConstructor().newInstance();
+        game.define(type("fixture/event/tick/Notice"));
+        var accelerate = tickerCaller(game);
+        Object ticker = java.lang.reflect.Proxy.newProxyInstance(game, new Class<?>[]{accelerate.getParameterTypes()[1]},
+                (proxy, method, values) -> {
+                    if (values[0] != level || values[1] != pos || values[2] != stateAtEntry || values[3] != entityAtEntry)
+                        throw new AssertionError("ticker arguments changed");
+                    return null;
+                });
+        var failure = new IllegalStateException("lookup");
         var move = entity.getClass().getMethod("method_5784", mover, vec);
-        int[] moves = {0}, lookups = {0}, resolved = {0};
+        int[] moves = {0}, lookups = {0}, resolved = {0}, cachedLookups = {0};
         Runnable work = () -> {
             try {
+                accelerate.invoke(null, null, ticker, level, pos, stateAtEntry, entityAtEntry);
+                drops.invoke(null, stateAtEntry, serverLevel, pos, null);
+                send.invoke(holder, List.of(), level, pos, stateAtEntry);
                 require(simple.invoke(cap, level, pos) == pos && chop.invoke(cap, level, pos, 0) == pos, "lookup return changed");
                 require(full.invoke(cap, level, pos, null, null, "north") == pos, "full lookup return changed");
+                require(full.invoke(cap, level, pos, stateAtEntry, entityAtEntry, "north") == pos, "typed lookup return changed");
+                require(maybe.invoke(cap, level, pos, null) == null, "null lookup return changed");
+                try { maybe.invoke(cap, level, pos, failure); throw new AssertionError("lookup failure swallowed"); }
+                catch (InvocationTargetException expected) { require(expected.getCause() == failure, "changed lookup failure"); }
+                require(Integer.valueOf(1).equals(primitive.invoke(cap, level, pos, false))
+                        && helper.invoke(null, level, pos, "unrelated") == pos, "changed non-lookup overloads");
+                require(cached.invoke(cache) == pos, "cached lookup lost forwarded result");
                 move.invoke(entity, null, vector);
                 try { move.invoke(entity, null, null); throw new AssertionError("exception swallowed"); }
                 catch (InvocationTargetException expected) { require(expected.getCause() instanceof NullPointerException, "wrong throwable"); }
@@ -202,7 +306,6 @@ public final class AgentBytecodeRegression {
             } catch (ReflectiveOperationException error) { throw new AssertionError(error); }
         };
         work.run();
-        game.define(type("fixture/event/tick/Notice"));
         Object handlerEndpoint = lateEndpoint(game, "HandlerEndpoint", true).getConstructor().newInstance();
         var prepared = new PreparedAgent(calls, locations, 32L << 20);
         var schedule = new AgentWork(10_000_000L, (stage, status, processed, total) -> {}, null);
@@ -235,14 +338,26 @@ public final class AgentBytecodeRegression {
             var recorder = new LocationRecorder(new LocationRecorder.Bridge() {
                 public boolean isServer(Object candidate) { return candidate == server; }
                 public LocationRecorder.Point locate(int kind, Object receiver, Object first, Object second, Object world) {
+                    if (kind == LocationRecorder.EXPLICIT_BLOCK_OPERATION && receiver == stateAtEntry && second == pos
+                            && (first == level || first == serverLevel))
+                        return new LocationRecorder.Point("world", 19, 70, 5, "block_operation", "state id", null, null, true);
+                    if (kind == LocationRecorder.TICKER_TARGET && receiver == entityAtEntry && first == level && second == pos)
+                        return new LocationRecorder.Point("world", 12, 72, 4, "block_entity", "accelerated", null, null, true);
                     if (kind == LocationRecorder.ENTITY_OPERATION && receiver == entity) moves[0]++;
-                    if (kind == LocationRecorder.CAPABILITY && first == level && second == pos) lookups[0]++;
+                    if (kind == LocationRecorder.CACHED_CAPABILITY && receiver == cache) {
+                        cachedLookups[0]++;
+                        return new LocationRecorder.Point("world", 8, 64, 3, "capability", "endpoint", null, null, true);
+                    }
+                    if (kind == LocationRecorder.CAPABILITY && first == level && second == pos) {
+                        lookups[0]++;
+                        return new LocationRecorder.Point("world", 8, 64, 3, "capability", "endpoint", null, null, true);
+                    }
                     return null;
                 }
                 public LocationRecorder.Point receiver(Object target) { return null; }
                 public LocationRecorder.Point locateLookup(int kind, Object receiver, Object first, Object second,
                                                           Object state, Object blockEntity, Object context, Object world) {
-                    if (stateType.isInstance(state) && blockEntityType.isInstance(blockEntity) && "north".equals(context))
+                    if (state == stateAtEntry && blockEntity == entityAtEntry && "north".equals(context))
                         resolved[0]++;
                     return locate(kind, receiver, first, second, world);
                 }
@@ -253,8 +368,20 @@ public final class AgentBytecodeRegression {
             var tick = server.getClass().getMethod("method_3748", BooleanSupplier.class);
             tick.invoke(server, (BooleanSupplier) () -> { work.run(); return true; });
             recorder.freeze(); prepared.finishCapture();
-            require(moves[0] == 2 && lookups[0] == 3 && resolved[0] == 1 && recorder.result().cutoff() == null,
+            var report = recorder.result();
+            require(moves[0] == 2 && lookups[0] == 7 && cachedLookups[0] == 1 && resolved[0] == 1 && report.cutoff() == null,
                     "missing spatial hook or typed lookup details");
+            var window = report.windows().get(0);
+            require(window.work().stream().filter(w -> w.point() != null && w.point().x() == 19)
+                            .mapToInt(LocationRecorder.Work::calls).sum() == 2,
+                    "native block operations lost their explicit world, position or block state");
+            require(window.work().stream().anyMatch(w -> "BlockEntityTicker.tick".equals(w.operation())
+                            && w.point() != null && w.point().x() == 12 && w.calls() == 1),
+                    "nested ticker dispatch lost its explicit target");
+            require(window.work().stream().filter(w -> w.point() != null && w.point().x() == 8)
+                            .mapToInt(LocationRecorder.Work::calls).sum() == 7 && !window.partial()
+                            && window.work().stream().mapToLong(LocationRecorder.Work::nanos).sum() == window.elapsedNanos(),
+                    "lookup scope dropped a null/throwing call, leaked a frame, or duplicated an interval: " + window.work());
         }
         RetainedCaptureProof.run(jvm, prepared, schedule, calls, locations, server, level, cap, simple, handlerEndpoint,
                 name -> lateEndpoint(game, name, false), AgentBytecodeRegression::sites);

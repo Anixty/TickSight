@@ -12,6 +12,8 @@ final class LocationCallerRegression {
     private final Point b = exact("one", 2, "block_entity", true);
     private final Point c = exact("one", 3, "block_entity", true);
     private final Object unseen = new Object();
+    private Point currentFaceHost;
+    private Point currentNode;
     private Limits nextLimits;
     private final Bridge bridge = new Bridge() {
         public Limits windowLimits(Limits previous) { return nextLimits == null ? previous : nextLimits; }
@@ -20,6 +22,8 @@ final class LocationCallerRegression {
         public void tickEnded() {}
         public Point receiver(Object receiver) { return receiver instanceof Point p ? p : null; }
         public boolean mayBeReceiver(Object receiver) { return receiver instanceof Point; }
+        public Point faceSlotHost(Object component) { return component == unseen ? currentFaceHost : null; }
+        public Point positionedNode(Object network, Object level, Object tuple) { return tuple == unseen ? currentNode : null; }
         public Point locate(int kind, Object receiver, Object first, Object second, Object world) {
             return first instanceof Point p ? p : null;
         }
@@ -34,9 +38,11 @@ final class LocationCallerRegression {
 
     static void run() {
         new LocationCallerRegression().exclusive();
-        new LocationCallerRegression().lateBinding(false);
-        new LocationCallerRegression().lateBinding(true);
+        new LocationCallerRegression().hostedCallback();
+        new LocationCallerRegression().preparedTransfers();
+        new LocationCallerRegression().historicalEndpoint();
         new LocationCallerRegression().tasks();
+        new LocationCallerRegression().nestedTasks();
         new LocationCallerRegression(3 * 768).memoryCutoff();
         new LocationCallerRegression(768).windowLimitChanges();
     }
@@ -73,6 +79,62 @@ final class LocationCallerRegression {
         long token = open(kind, first, op);
         now += millis * MS;
         recorder.close(token, false, now);
+    }
+
+    private void preparedTransfers() {
+        Object wrapper = new Object();
+        long tick = open(SERVER_TICK, null, null);
+        currentNode = exact("one", 4, POSITIONED_NODE_HOST, true);
+        long batch = recorder.open(POSITIONED_BATCH, server, server, null, "batch", now);
+        long node = recorder.open(POSITIONED_NODE, server, server, unseen, "node", now);
+        if (batch == 0 || node == 0) throw new AssertionError("missing batch or node");
+        recorder.open(FRESH_TRANSFER, wrapper, wrapper.getClass(), null, null, now);
+        recorder.close(node, false, now += MS);
+        long transfer = recorder.open(TRANSFER_WORK, wrapper, null, null, "transfer", now);
+        if (transfer == 0) throw new AssertionError("fresh operation lost its verified source");
+        recorder.close(transfer, false, now += 3 * MS);
+        currentNode = null;
+        if (recorder.open(TRANSFER_WORK, wrapper, null, null, "removed", now) != 0)
+            throw new AssertionError("detached source retained");
+        recorder.close(batch, true, now);
+        currentNode = exact("one", 4, POSITIONED_NODE_HOST, true);
+        batch = recorder.open(POSITIONED_BATCH, server, server, null, "next batch", now);
+        if (recorder.open(TRANSFER_WORK, wrapper, null, null, "reused", now) != 0)
+            throw new AssertionError("previous batch leaked");
+        recorder.close(batch, false, now);
+        recorder.close(tick, false, now);
+        var window = recorder.result().windows().get(0);
+        checkTotal(window, 4);
+        var row = window.work().stream().filter(w -> "transfer".equals(w.operation())).findFirst().orElseThrow();
+        if (row.nanos() != 3 * MS || !row.granularity().equals("unknown") || !row.point().kind().equals(TRANSFER_SOURCE)
+                || row.callerPoint() != null) throw new AssertionError("incorrect transfer attribution: " + row);
+    }
+
+    private void hostedCallback() {
+        long tick = open(SERVER_TICK, null, null);
+        currentFaceHost = exact("one", 9, FACE_SLOT_HOST, true);
+        long hosted = recorder.open(FACE_SLOT_COMPONENT, unseen, null, null, "face", now);
+        if (hosted == 0) throw new AssertionError("verified component was not recorded");
+        now += 4 * MS;
+        interval(LEVEL_BLOCK_OPERATION, b, "direct", 2);
+        var task = new Object();
+        recorder.admit(task, true, now);
+        currentFaceHost = null;
+        long missing = recorder.open(FACE_SLOT_COMPONENT, unseen, null, null, "removed", now);
+        if (missing == 0) throw new AssertionError("stale nested member inherited the outer face");
+        recorder.close(missing, false, now += 3 * MS);
+        recorder.close(hosted, false, now);
+        recorder.close(tick, false, now);
+        long queued = open(TASK, task, null);
+        recorder.close(queued, false, now += MS);
+        var windows = recorder.result().windows();
+        checkTotal(windows.get(0), 9);
+        check(windows.get(0), "direct", 2, b, null);
+        check(windows.get(0), "removed", 3, null, null);
+        Work face = windows.get(0).work().stream().filter(w -> "face".equals(w.operation())).findFirst().orElseThrow();
+        if (!face.granularity().equals("unknown") || !FACE_SLOT_HOST.equals(face.point().kind()) || face.callerPoint() != null
+                || face.nanos() != 4 * MS || !windows.get(1).origins().isEmpty())
+            throw new AssertionError("host became a target or submission source: " + face);
     }
 
     private void exclusive() {
@@ -116,17 +178,21 @@ final class LocationCallerRegression {
         check(window, "ownerChild", 3, null, b);
         check(window, "resumed", 5, null, a);
         check(window, "crossWorld", 6, otherWorld, a);
-        check(window, "acrossBoundary", 1, null, null);
-        check(window, "worldTick", 1, null, null);
+        for (String operation : List.of("acrossBoundary", "worldTick")) {
+            Work child = window.work().stream().filter(w -> operation.equals(w.operation())).findFirst().orElseThrow();
+            if (child.nanos() != MS || !"unknown".equals(child.granularity()) || child.point() == null
+                    || !WORLD_CONTEXT.equals(child.point().kind()) || !"two".equals(child.point().dimension())
+                    || child.callerPoint() != null) throw new AssertionError("incorrect inherited dimension: " + child);
+        }
         check(window, "chunk", 1, chunk, null);
         check(window, "overlap", 1, overlap, null);
         check(window, "outsideChild", 1, null, null);
         check(window, "unowned", 1, null, null);
     }
 
-    private void lateBinding(boolean mixedScope) {
+    private void historicalEndpoint() {
         Object handler = new Object();
-        recorder.observe(handler, b, now);
+        recorder.observe(handler, now);
         for (Point caller : List.of(a, c)) {
             long tick = open(SERVER_TICK, null, null);
             long actor = open(RECEIVER, caller, null);
@@ -134,13 +200,11 @@ final class LocationCallerRegression {
             recorder.close(actor, false, now);
             recorder.close(tick, false, now);
         }
-        recorder.observe(handler, exact("one", 9, "block_entity", !mixedScope), now);
-        Point target = mixedScope ? null : new Point("one", null, null, null, "world", "Shared handler", null, null, true);
         List<Window> windows = recorder.result().windows();
         for (int i = 0; i < 2; i++) {
             Window window = windows.get(i);
             checkTotal(window, 40);
-            check(window, "shared", 40, target, i == 0 ? a : c);
+            check(window, "shared", 40, null, i == 0 ? a : c);
             if (window.work().size() > 4) throw new AssertionError("retained a row per invocation");
         }
     }
@@ -149,7 +213,9 @@ final class LocationCallerRegression {
         Object wrapped = new Object(), raw = new Object(), unrelated = new Object();
         long tick = open(SERVER_TICK, null, null);
         long actor = open(RECEIVER, a, null);
+        long neighbor = open(LEVEL_BLOCK_OPERATION, b, "neighbor");
         recorder.admit(wrapped, true, now);
+        recorder.close(neighbor, false, now);
         recorder.admit(raw, false, now);
         // Pumping an unrelated task while A is active must not lend it A's coordinates.
         long nestedTask = open(TASK, unrelated, null);
@@ -167,8 +233,45 @@ final class LocationCallerRegression {
         for (int i = 1; i <= 3; i++) {
             if (!windows.get(i).betweenTicks()) throw new AssertionError("missing between-tick window");
             checkTotal(windows.get(i), 2);
+            var origins = windows.get(i).origins();
+            if (!origins.equals(i == 2 ? List.of(new Origin(a, 1)) : List.of()))
+                throw new AssertionError("incorrect enqueue site " + origins);
             check(windows.get(i), "queued", 2, null, i == 2 ? a : null);
         }
+    }
+
+    private void nestedTasks() {
+        // Equal Runnable instances exercise reference identity for the queue and the doRunTask bridge.
+        record Item(int id) implements Runnable { @Override public void run() {} }
+        Item outer = new Item(1), nested = new Item(1), raw = new Item(1);
+        long tick = open(SERVER_TICK, null, null);
+        long actor = open(RECEIVER, a, null);
+        recorder.admit(outer, true, now);
+        recorder.close(actor, false, now);
+        actor = open(RECEIVER, b, null);
+        recorder.admit(nested, true, now);
+        recorder.close(actor, false, now);
+        recorder.close(tick, false, now);
+        long task = open(TASK, outer, null);
+        if (recorder.open(TASK, server, outer, null, null, now) != 0)
+            throw new AssertionError("super call counted as a second scheduling occurrence");
+        interval(ENDPOINT_ARGUMENT, unseen, "outerBefore", 2);
+        long inner = open(TASK, nested, null);
+        interval(ENDPOINT_ARGUMENT, unseen, "inner", 3);
+        recorder.close(inner, true, now);
+        inner = open(TASK, raw, null);
+        interval(ENDPOINT_ARGUMENT, unseen, "unobserved", 4);
+        recorder.close(inner, false, now);
+        interval(ENDPOINT_ARGUMENT, unseen, "outerAfter", 5);
+        recorder.close(task, false, now);
+        Window window = recorder.result().windows().get(1);
+        checkTotal(window, 14);
+        check(window, "outerBefore", 2, null, a);
+        check(window, "inner", 3, null, b);
+        check(window, "unobserved", 4, null, null);
+        check(window, "outerAfter", 5, null, a);
+        if (!window.origins().equals(List.of(new Origin(a, 1), new Origin(b, 1))))
+            throw new AssertionError("unexpected nested scheduling origins " + window.origins());
     }
 
     private void memoryCutoff() {

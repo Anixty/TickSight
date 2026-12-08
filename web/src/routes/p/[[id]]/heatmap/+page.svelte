@@ -4,17 +4,18 @@
   import { goto } from '$app/navigation';
   import type { Snapshot } from '@sveltejs/kit';
   import ValueControls from '$lib/ValueControls.svelte';
-  import { callSourceLabel, dimensionLoad, entryValue, handlerInPeriod, handlerWindowLabel, handlerWindow, locationHandlerKey, locationHandlerLabel, locationPhaseLabel,
-    mappedHandlerEntries, readMapPeriod, readMode, readTick, shortOperation, summarizeLocationCoverage, tickOperation } from '$lib/profiling';
+  import DispatchGroups from './DispatchGroups.svelte';
+  import { mapAttributionLabel, describeLocation, dimensionLoad, entryValue, handlerInPeriod, handlerWindowLabel, handlerWindow, locationHandlerKey, locationHandlerLabel, locationPhaseLabel,
+    locationOperationLabel, mappedHandlerEntries, readMapPeriod, readMode, readTick, shortOperation, summarizeLocationCoverage, tickOperation } from '$lib/profiling';
   import { cellKey, cellSize, loadColor, mapCell, mapSelectionRect, isRectSelected, mapIndividualUrl, mapNames, mapSizes,
     mapTeleport, chunkTeleport, spatialIndex, mapRowQuery, viewportBuckets, selectRect, selectionEdges, scaleBar, minimumMerge, maximumMerge,
-    defaultMerge, mapTrackTarget, mapTrackCommands, mapBlockCommand, chatCommandLimit, commandForClipboard, separateCoveredAreas,
+    defaultMerge, mapTrackTarget, mapTrackCommands, mapBlockCommand, chatCommandLimit, commandForClipboard, separateCoveredAreas, matchesRegistryId, mapRegistryIds,
     type CoveredChunk, type MapRect, type MapSource } from '$lib/heatmap';
   import { copyTPCommand, copyCommand } from '$lib/utils';
   import { chunkTelemetryIndex, recordedLayers } from '$lib/chunkTelemetry';
   import { defaultLayers, layerOptions, layerStorageKey, readLayers, writeLayers, layerColor,
     mergeStorageKey, readMerge, writeMerge } from '$lib/mapLayers';
-  import type { ChunkState, ChunkTicketSource, ChunkTelemetryScope, LocationHandler } from '$lib/types';
+  import type { ChunkState, ChunkTicketSource, ChunkTelemetryScope, DispatchAnchor, LocationHandler, LocationsReport } from '$lib/types';
   import type { LayoutData } from '../$types';
 
   export let data: LayoutData;
@@ -36,9 +37,12 @@
   let layersReady = false;
   let stateTick = Math.max(1, data.profile.chunkTelemetry?.completeThroughTick ?? data.timelineTicks);
   let compact = false;
+  let instancesOpen = false;
   let optionsOpen = false;
+  let registryFocused = false;
   let width = 0, height = 0;
   let selection: MapRect[] = [];
+  let observedDevice: DispatchAnchor | null = null;
   let draft: MapRect | null = null;
   type PointerPoint = { x: number; y: number; clientX: number; clientY: number; type: string };
   let drag: { pointerId: number; pointerType: string; x: number; y: number; worldX: number; worldZ: number;
@@ -57,6 +61,7 @@
   let context: { rects: MapRect[]; track: ReturnType<typeof mapTrackTarget>; x: number; y: number; worldX: number; worldZ: number } | null = null;
   let blockY: number | undefined;
   let fittedDimension = '';
+  let fittedRegistryId = '';
   let fittedProfile: LayoutData['profile'] | null = null;
   let animation = 0;
   let resizeFrame = 0;
@@ -78,7 +83,11 @@
   $: handlers = (locations?.phases?.handlers ?? []).filter(handler => handlerInPeriod(handler, period));
   $: workKey = $page.url.searchParams.get('work') ?? '';
   $: selectedHandler = workKey ? handlers.find(handler => locationHandlerKey(handler) === workKey) : undefined;
-  $: activeEntries = workKey && locations ? mappedHandlerEntries(selectedHandler ? [selectedHandler] : [], data.profile.ticks) : unfilteredEntries;
+  $: workEntries = workKey && locations ? mappedHandlerEntries(selectedHandler ? [selectedHandler] : [], data.profile.ticks) : unfilteredEntries;
+  $: registryId = ($page.url.searchParams.get('registry') ?? '').trim().toLowerCase();
+  $: registryOptions = registryFocused ? mapRegistryIds(workEntries) : [];
+  $: registrySuggestions = registryOptions.filter(id => id.includes(registryId)).slice(0, 100);
+  $: activeEntries = registryId ? workEntries.map(group => ({ ...group, entries: group.entries.filter(e => matchesRegistryId(e, registryId)) })) : workEntries;
   $: selectedDimension = $page.url.searchParams.get('dimension');
   $: dimension = selectedDimension && dimensions.includes(selectedDimension) ? selectedDimension
     : data.entries[0]?.name ?? dimensions[0] ?? '';
@@ -88,6 +97,11 @@
     : [period === 'tick' ? locations.ticks : locations.betweenTicks] : [];
   $: coverageTick = mode === 'tick' ? selectedTick : 0;
   $: coverage = locations ? summarizeLocationCoverage(locationWindows, coverageTick) : null;
+  $: executing = !instancesOpen ? [] : (locations?.logicalOwners ?? [])
+    .filter(row => period === 'all' || row.betweenTicks === (period === 'between'))
+    .map(row => ({ row, totals: summarizeLocationCoverage([row.ticks], coverageTick) }))
+    .filter(({ totals }) => totals.elapsed > 0)
+    .sort((a, b) => b.totals.elapsed - a.totals.elapsed);
   $: gains = locations?.spatialGain?.filter(row => (!coverageTick || row.tick === coverageTick)
     && (period === 'all' || row.betweenTicks === (period === 'between')));
   $: outsideTicker = gains?.reduce((sum, row) => ({
@@ -98,14 +112,14 @@
     .sort((a, b) => b.totals.elapsed - a.totals.elapsed);
   $: handlerCoverage = selectedHandler ? summarizeLocationCoverage([selectedHandler.ticks], coverageTick) : null;
   $: knownWorlds = selectedHandler ? Object.entries(selectedHandler.worlds).map(([dimension, ticks]) =>
-    [dimension, summarizeLocationCoverage([ticks], coverageTick).world] as const).filter(([, nanos]) => nanos > 0) : [];
+    [dimension, summarizeLocationCoverage([ticks], coverageTick)] as const).filter(([, totals]) => totals.elapsed > 0) : [];
   $: withinCoverage = locations && period === 'all' ? summarizeLocationCoverage([locations.ticks], coverageTick) : null;
   $: betweenCoverage = locations && period !== 'tick'
     ? summarizeLocationCoverage([locations.betweenTicks], coverageTick, true) : null;
   $: contextCoverage = locations && info ? summarizeLocationCoverage(locationWindows, mode === 'average' ? 0 : info.tick) : null;
   $: telemetry = chunkTelemetryIndex(data.profile.chunkTelemetry);
   $: dimensions = [...new Set([...data.entries.map(group => group.name),
-    ...data.betweenEntries.map(group => group.name), ...telemetry.dimensions])];
+    ...data.betweenEntries.map(group => group.name), ...telemetry.dimensions, ...dispatchDimensions(locations)])];
   $: dimensionTotals = dimensionLoad(activeEntries, source, mode, selectedTick);
   $: dimensionTitle = 'Share of mapped work across dimensions for the selected period and source' +
     (mode === 'peak' && dimensionTotals.total > 0 ? ` · shared peak tick ${dimensionTotals.tick}` : '');
@@ -124,7 +138,8 @@
   $: zoneChunks = chunkLayers ? telemetry.chunksAt(dimension, layerTick, visibleWorld) : [];
   $: statePlayers = stateLayers ? telemetry.playersAt(dimension, layerTick) : [];
   $: loadedChunks = telemetry.loadedChunks(dimension);
-  $: areas = separateCoveredAreas(loadedChunks.length ? loadedChunks : observedObjectChunks(dimension, data.entries, data.betweenEntries));
+  $: areas = separateCoveredAreas(registryId ? observedObjectChunks(dimension, source, activeEntries) : loadedChunks.length ? loadedChunks
+    : observedObjectChunks(dimension, 'all', data.entries, data.betweenEntries));
   $: layerPlayers = effectiveLayers.players ? statePlayers : [];
   $: playerNames = new Map([...(telemetry.data?.actors?.map(actor => [actor.uuid, actor.name] as const) ?? []),
     ...statePlayers.map(player => [player.uuid, player.name] as const)]);
@@ -143,6 +158,7 @@
   $: mode = hasAverage ? (requestedMode === 'peak' && !hasPeaks || requestedMode === 'tick' && !hasTicks
     ? 'average' : requestedMode) : requestedMode === 'peak' && hasPeaks ? 'peak' : 'tick';
   $: selectedTick = readTick($page.url.searchParams.get('tick'), data.timelineTicks);
+  $: matchingTime = registryId && (mode === 'average' || index.history) ? index.metric(index.selected, mode, selectedTick) : null;
   $: size = cellSize(scale, merge);
   $: cells = index.buckets(size, mode, selectedTick);
   $: maximum = [...cells.values()].reduce((max, cell) => Math.max(max, cell.metric.value), 0);
@@ -152,7 +168,7 @@
   $: summary = selection.length ? index.summarize(selection, mode, selectedTick) : null;
   $: tooltipRects = selection.length ? selection : tooltip ? [tooltip.rect] : [];
   $: info = tooltip ? summary ?? index.summarize(tooltipRects, mode, selectedTick) : null;
-  $: attributedRows = selectedHandler ? index.rowsIn : handlerRowQuery(handlers, data.profile.ticks, dimension, source);
+  $: attributedRows = selectedHandler ? index.rowsIn : handlerRowQuery(handlers, data.profile.ticks, dimension, source, registryId);
   $: attributedHotspots = info && tooltipRects.length ? attributedRows(tooltipRects, mode, info.tick)
     .map(entry => ({ entry, nanos: entryValue(entry, mode === 'peak' ? 'tick' : mode, info.tick) }))
     .filter(row => row.nanos > 0).sort((a, b) => b.nanos - a.nanos) : [];
@@ -185,13 +201,16 @@
   $: cursor = pointer && !pinch ? cursorBlock(pointer, width, height, scale, center) : null;
   $: if (data.profile !== activeProfile) resetProfile();
   $: if (width && height && (dimension !== fittedDimension || data.profile !== fittedProfile)) {
-    fittedDimension = dimension; fittedProfile = data.profile;
+    fittedDimension = dimension; fittedProfile = data.profile; fittedRegistryId = registryId;
     areaIndex = 0; gotoOpen = false; selection = [];
     fit(areas[0]?.bounds);
+  } else if (fittedRegistryId !== registryId) {
+    fittedRegistryId = registryId; areaIndex = 0; gotoOpen = false;
+    if (autoFit && width && height && areas.length) fit(areas[0].bounds);
   }
   $: if (canvas) requestPaint(width, height, scale, center, size, cells, maximum, parentSize, parentCells, parentMaximum,
     shownSelection, outline, draft, index, mode, ruler, layers, effectiveLayers, zoneChunks, layerPlayers, layerScope);
-  $: hideOnChange(dimension, source, period, mode, selectedTick, merge);
+  $: hideOnChange(dimension, source, period, mode, selectedTick, merge, registryId);
 
   type MapSnapshot = { profile: string; dimension: string; stateTick: number; center: { x: number; z: number }; scale: number;
     selection: MapRect[]; areaIndex?: number };
@@ -213,6 +232,7 @@
       center = { ...saved.center }; scale = saved.scale;
       areaIndex = saved.areaIndex ?? 0; gotoOpen = false;
       selection = saved.selection.map(rect => ({ ...rect }));
+      observedDevice = null;
       // The first ResizeObserver notification must not replace a restored camera with Fit.
       autoFit = false; fittedProfile = data.profile; fittedDimension = saved.dimension;
       context = null; optionsOpen = false; layersOpen = false;
@@ -221,6 +241,7 @@
 
   function resetProfile() {
     activeProfile = data.profile;
+    observedDevice = null;
     cancelGesture(); cancelZoom();
     stateTick = Math.max(1, data.profile.chunkTelemetry?.completeThroughTick ?? data.timelineTicks); layersOpen = false;
     merge = readMerge(); selection = []; autoFit = true; fittedProfile = null;
@@ -230,7 +251,16 @@
     return value === 'blocks' || value === 'entities' ? value : 'all';
   }
 
-  function setMapQuery(values: Record<string, string>) {
+  function dispatchDimensions(report?: LocationsReport) {
+    const names = new Set<string>();
+    for (const manager of report?.dispatchManagers ?? [])
+      for (const anchor of manager.anchors) names.add(anchor.dimension);
+    for (const row of report?.dispatchGroups ?? [])
+      for (const device of row.subscribers?.devices ?? []) names.add(device.dimension);
+    return names;
+  }
+
+  function setMapQuery(values: Record<string, string>, replaceState = false) {
     const url = new URL($page.url);
     if ('period' in values) {
       url.searchParams.delete('between');
@@ -240,13 +270,16 @@
       if (value) url.searchParams.set(key, value);
       else url.searchParams.delete(key);
     }
-    if (url.href !== $page.url.href) void goto(url, { keepFocus: true, noScroll: true });
+    if (url.href !== $page.url.href) return goto(url, { keepFocus: true, noScroll: true, replaceState });
   }
 
-  function handlerRowQuery(handlers: LocationHandler[], ticks: number, dimension: string, source: MapSource): ReturnType<typeof mapRowQuery> {
+  function handlerRowQuery(handlers: LocationHandler[], ticks: number, dimension: string, source: MapSource, id: string): ReturnType<typeof mapRowQuery> {
     let query: ReturnType<typeof mapRowQuery>;
     return (rects, mode, tick) => {
-      query ??= mapRowQuery(mappedHandlerEntries(handlers, ticks, dimension)[0]?.entries ?? [], source);
+      if (!query) {
+        const rows = mappedHandlerEntries(handlers, ticks, dimension)[0]?.entries ?? [];
+        query = mapRowQuery(id ? rows.filter(e => matchesRegistryId(e, id)) : rows, source);
+      }
       return query(rects, mode, tick);
     };
   }
@@ -265,9 +298,11 @@
     return [...rows].sort((a, b) => b[1].nanos - a[1].nanos);
   }
 
-  function* observedObjectChunks(name: string, ...groups: LayoutData['entries'][]): Iterable<CoveredChunk> {
-    for (const window of groups) for (const { position } of window.find(group => group.name === name)?.entries ?? [])
-      yield { x: Math.floor(position.x / 16), z: Math.floor(position.z / 16) };
+  function* observedObjectChunks(name: string, source: MapSource, ...groups: LayoutData['entries'][]): Iterable<CoveredChunk> {
+    for (const window of groups) for (const entry of window.find(group => group.name === name)?.entries ?? []) {
+      if (source === 'all' || source === entry.source)
+        yield { x: Math.floor(entry.position.x / 16), z: Math.floor(entry.position.z / 16) };
+    }
   }
 
   const formatTime = (value: number) => value >= 1_000_000
@@ -280,6 +315,8 @@
   const coveragePart = (value: number, elapsed: number) => `${formatTime(value)} / ${formatTime(elapsed)}` +
     (elapsed > 0 ? ` (${percent.format(value * 100 / elapsed)}%)` : '');
   const scopeName = () => source === 'blocks' ? 'Blocks' : source === 'entities' ? 'Entities' : 'All objects';
+  const mappedRoles = (coverage: { caller: number; host: number }, format = formatTime) =>
+    (coverage.caller ? ` · Call source ${format(coverage.caller)}` : '') + (coverage.host ? ` · Located context ${format(coverage.host)}` : '');
   const rectLabel = (rect: MapRect) => `X ${rect.minX}…${rect.maxX - 1}, Z ${rect.minZ}…${rect.maxZ - 1}`;
 
   onMount(() => {
@@ -363,6 +400,7 @@
   }
   function fit(bounds = areas[areaIndex]?.bounds ?? areas[0]?.bounds) {
     cancelZoom(); cancelGesture();
+    observedDevice = null;
     autoFit = true;
     center = bounds ? { x: (bounds.minX + bounds.maxX) / 2, z: (bounds.minZ + bounds.maxZ) / 2 } : { x: 0, z: 0 };
     scale = bounds ? Math.max(.001, Math.min(64, width / (bounds.maxX - bounds.minX + 8),
@@ -374,6 +412,19 @@
     fit();
     gotoOpen = false;
     areaToggle?.focus();
+  }
+  async function showObservedDevice(anchor: DispatchAnchor) {
+    if (dimension !== anchor.dimension) {
+      await setMapQuery({ dimension: anchor.dimension });
+      await flush();
+      if (dimension !== anchor.dimension) return;
+    }
+    cancelZoom(); cancelGesture();
+    autoFit = false; selection = []; context = null;
+    observedDevice = anchor;
+    center = { x: anchor.x + 0.5, z: anchor.z + 0.5 };
+    scale = Math.max(scale, merge);
+    viewport?.focus();
   }
   function zoom(factor: number, x = width / 2, y = height / 2) {
     clearLongPress();
@@ -829,6 +880,13 @@
           on:change={(event) => setMapQuery({ source: event.currentTarget.value })}>
           <option value="blocks">Blocks</option><option value="entities">Entities</option><option value="all">All</option>
         </select></label>
+        <label class="map-label source-option" title="Recorded object, associated item or capability ID. Use a namespace to include all its IDs.">Registry ID
+          <input type="search" class="map-input w-44" list="heatmap-registry-ids" placeholder="ID or namespace:"
+            value={registryId} autocomplete="off" spellcheck="false"
+            on:focus={() => registryFocused = true} on:blur={() => registryFocused = false}
+            on:input={(event) => setMapQuery({ registry: event.currentTarget.value.trim().toLowerCase() }, true)} />
+        </label>
+        <datalist id="heatmap-registry-ids">{#each registrySuggestions as id}<option value={id}></option>{/each}</datalist>
         <label class="map-label merge-option" title="Cell width in pixels before the next merge level">Merge
           <input aria-label="Merge sensitivity" type="range" min={minimumMerge} max={maximumMerge} step="1" bind:value={merge} class="w-24 accent-neutral-400" />
           <span class="w-10 text-neutral-400">{merge}px</span>
@@ -907,11 +965,14 @@
   </div>
   {#if selectedHandler && handlerCoverage}
     <details class="text-xs text-neutral-300" open={handlerCoverage.mapped === 0}>
-      <summary>Recorded work · {formatTime(handlerCoverage.elapsed)}</summary>
-      <p>Mapped {coveragePart(handlerCoverage.mapped, handlerCoverage.elapsed)}{handlerCoverage.caller ? ` · Call source ${formatTime(handlerCoverage.caller)}` : ''}</p>
+      <summary>Recorded work{registryId ? ' · all IDs' : ''} · {formatTime(handlerCoverage.elapsed)}</summary>
+      <p>Mapped {coveragePart(handlerCoverage.mapped, handlerCoverage.elapsed)}{mappedRoles(handlerCoverage)}</p>
       <p>Target · XYZ {formatTime(handlerCoverage.exact)} · Chunk {formatTime(handlerCoverage.chunk)} · Dimension only {formatTime(handlerCoverage.world)}
         · Unknown {formatTime(handlerCoverage.unknown)}{handlerCoverage.outside ? ` · Outside selection ${formatTime(handlerCoverage.outside)}` : ''}</p>
-      {#each knownWorlds as [world, nanos]}<p>{world} · {formatTime(nanos)}</p>{/each}
+      {#each knownWorlds as [world, totals]}
+        {#if totals.world}<p>Dimension {world} · {formatTime(totals.world)}</p>{/if}
+        {#if totals.context}<p>Execution context {world} · {formatTime(totals.context)}</p>{/if}
+      {/each}
       {#if handlerCoverage.partial}<p>Includes partial recording.</p>{/if}
       {#if selectedHandler.dispatchRoot}<p class="break-all">Dispatched by {selectedHandler.dispatchRoot}</p>{/if}
       {#if selectedHandler.name && !selectedHandler.resolved}<p>Delegate method unavailable.</p>{/if}
@@ -923,7 +984,7 @@
     </details>
   {:else if handlerTotals.some(({totals}) => totals.unmapped > 0)}
     <details class="text-xs text-neutral-300">
-      <summary>Work without a map position</summary>
+      <summary>Work without a map position{registryId ? ' · all IDs' : ''}</summary>
       <div class="max-h-40 overflow-auto">
         {#each handlerTotals.filter(({totals}) => totals.unmapped > 0).sort((a,b) => b.totals.unmapped - a.totals.unmapped) as { handler, totals }}
           <p><button type="button" class="text-blue-300 text-left" on:click={() => setMapQuery({ work: locationHandlerKey(handler) })}>
@@ -931,6 +992,34 @@
         {/each}
       </div>
     </details>
+  {/if}
+  {#if !selectedHandler && (locations?.logicalOwners?.length || locations?.logicalOwnerOverflow)}
+    <details class="text-xs text-neutral-300" bind:open={instancesOpen}>
+      <summary>Work by receiver instance · all dimensions{registryId ? ' · all IDs' : ''}</summary>
+      {#if locations?.logicalOwnerOverflow}<p>Instance limit reached. Additional work is included in coverage.</p>{/if}
+      <div class="max-h-40 overflow-auto">
+        {#each executing as { row, totals }}
+          <p class="break-all"><strong>#{row.id} {row.type}</strong> · {formatTime(totals.elapsed)}
+            · {row.contextDimension ? `Execution context ${row.contextDimension}` : row.targetDimension ?? (row.hostDimension ? 'Target dimension unknown' : 'Dimension unknown')}
+            {#if row.hostDimension} · Located context in {row.hostDimension}{/if}
+            · {row.betweenTicks ? 'Between ticks' : 'In tick'}</p>
+          <p class="mb-1">Target · XYZ {formatTime(totals.exact)} · Chunk {formatTime(totals.chunk)}
+            · Dimension only {formatTime(totals.world)} · Unknown {formatTime(totals.unknown)}
+            {#if totals.outside} · Outside selection {formatTime(totals.outside)}{/if}
+            {#if totals.caller} · Call source {formatTime(totals.caller)}{/if}
+            {#if totals.host} · Located context {formatTime(totals.host)}{/if}
+            {#if totals.partial} · Partial{/if}</p>
+        {:else}
+          <p>No instance time in this period.</p>
+        {/each}
+      </div>
+    </details>
+  {/if}
+  {#if locations?.dispatchGroups?.length || locations?.dispatchGroupOverflow}
+    {#key data.profile}
+      <DispatchGroups rows={locations.dispatchGroups ?? []} managers={locations.dispatchManagers ?? []}
+        overflow={locations.dispatchGroupOverflow} {formatTime} showAnchor={showObservedDevice} clearAnchor={() => observedDevice = null} />
+    {/key}
   {/if}
   <div class="flex flex-wrap items-center gap-2 text-sm">
     <button class="map-button" aria-label="Zoom in" on:click={() => zoom(1.7)}>+</button>
@@ -962,6 +1051,11 @@
     </button>
     {/if}
     <span class="text-neutral-300">{mapNames[mapSizes.indexOf(size)]} · {size} × {size} blocks</span>
+    {#if registryId}
+      <span class="text-neutral-300">Matching {registryId} · {index.selected.length} {index.selected.length === 1 ? 'entry' : 'entries'}{matchingTime ? ` · ${metricLabel(matchingTime.value)}` : ''}
+        {mode === 'peak' && matchingTime ? ` · tick ${matchingTime.tick}` : ''}</span>
+      <button class="map-button" on:click={() => setMapQuery({ registry: '' })}>Clear ID</button>
+    {/if}
     {#if summary}<span class="text-neutral-300">Selected {summary.objects} entries · {metricLabel(summary.value)} · {percent.format(summary.percent)}%{mode === 'peak' ? ` · tick ${summary.tick}` : ''}</span>{/if}
     <span class="ml-auto text-xs text-neutral-400" title="A chunk with at least one recorded block or entity tick">Ticked chunks</span>
     <span class="h-2 w-20 rounded" style="background:linear-gradient(to right,hsl(120 62% 46%),hsl(60 62% 46%),hsl(20 62% 46%))"></span>
@@ -971,20 +1065,20 @@
   {#key data.profile}
     {#if coverage}
       <details class="text-xs text-neutral-300">
-        <summary>Recording details</summary>
+        <summary>Recording details{registryId ? ' · all IDs' : ''}</summary>
         <div class="max-h-20 overflow-y-auto sm:max-h-[min(10rem,25dvh)]">
           {#if coverage.count}
             {#if period !== 'between'}
               <p>{period === 'all' ? 'Server ticks + between-tick tasks' : 'Server ticks'}{locations?.scoped ? ' · scoped' : ''}
                 · Mapped {coveragePart(coverage.mapped, coverage.elapsed)}
-                {#if coverage.caller} · Call source {formatTime(coverage.caller)}{/if}
+                {mappedRoles(coverage)}
                 {#if withinCoverage}
                   · server {formatTime(withinCoverage.elapsed)} + tasks {formatTime(coverage.elapsed - withinCoverage.elapsed)}
                 {/if}
                 {#if coverage.partial} · includes partial work{/if}
               </p>
             {/if}
-            {#if period === 'between'}<p>Mapped {coveragePart(coverage.mapped, coverage.elapsed)}{coverage.caller ? ` · Call source ${formatTime(coverage.caller)}` : ''}</p>{/if}
+            {#if period === 'between'}<p>Mapped {coveragePart(coverage.mapped, coverage.elapsed)}{mappedRoles(coverage)}</p>{/if}
             <p>Target · XYZ {formatTime(coverage.exact)} · chunk only {formatTime(coverage.chunk)} · world {formatTime(coverage.world)}
               · {locations?.scoped ? 'unresolved location or scope' : 'unknown location'} {formatTime(coverage.unknown)}
               {#if coverage.outside} · outside scope {formatTime(coverage.outside)}{/if}
@@ -1009,7 +1103,7 @@
             <p>Between-tick tasks{locations?.scoped ? ' · scoped' : ''} · complete buckets
               {#if betweenCoverage.elapsed > 0}
                 · Mapped {coveragePart(betweenCoverage.mapped, betweenCoverage.elapsed)}
-                · Target XYZ {formatTime(betweenCoverage.exact)}{betweenCoverage.caller ? ` · Call source ${formatTime(betweenCoverage.caller)}` : ''}
+                · Target XYZ {formatTime(betweenCoverage.exact)}{mappedRoles(betweenCoverage)}
                 · {betweenCoverage.count} {betweenCoverage.count === 1 ? 'tick' : 'ticks'} with task work
               {:else}
                 · no complete task time measured
@@ -1026,11 +1120,17 @@
     on:pointercancel={cancelGesture} on:lostpointercapture={lostCapture} on:pointerleave={pointerleave}
     on:contextmenu={openContext} on:keydown={keydown}>
     <canvas bind:this={canvas} class="block" style:width={`${width}px`} style:height={`${height}px`} aria-hidden="true"></canvas>
+    {#if observedDevice && observedDevice.dimension === dimension}
+      <span class="device-marker" aria-label={`Observed device at ${observedDevice.x}, ${observedDevice.y}, ${observedDevice.z}`}
+        style:left={`${(observedDevice.x + 0.5 - center.x) * scale + width / 2}px`}
+        style:top={`${(observedDevice.z + 0.5 - center.z) * scale + height / 2}px`}></span>
+    {/if}
     {#if cursor}<output class="pointer-events-none absolute bottom-1 left-2 font-mono text-[11px] text-neutral-300"
       aria-label="Cursor block position" aria-live="off">X {cursor.x}, Z {cursor.z}</output>{/if}
     <div class="sr-only" role="row"><span role="gridcell">{dimension} · X {Math.floor(center.x)}, Z {Math.floor(center.z)} · {size} × {size} blocks. Scale: {number.format(ruler.blocks)} blocks. Arrow keys pan, plus and minus zoom.</span></div>
     <p id="map-help" class="sr-only">Drag to pan. Scroll to zoom. Ctrl-drag adds from outside or cuts from inside the selected area. Right-click for actions.</p>
-    {#if !entries.length}<p class="pointer-events-none absolute left-4 top-4 text-neutral-300">No recorded objects in this dimension.</p>{/if}
+    {#if registryId && !index.selected.length}<p class="pointer-events-none absolute left-4 top-4 text-neutral-300">No mapped entries match this ID in this view.</p>
+    {:else if !entries.length}<p class="pointer-events-none absolute left-4 top-4 text-neutral-300">No timed entries in this view.</p>{/if}
   </div>
 </div>
 
@@ -1042,7 +1142,7 @@
     {#each tooltipRects.slice(0, 4) as rect}<p>{rectLabel(rect)}</p>{/each}
     {#if tooltipRects.length > 4}<p>+ {tooltipRects.length - 4} rectangles</p>{/if}
     <p class="mt-2 font-semibold">{mode === 'average' ? 'Average' : mode === 'peak' ? 'Peak' : 'Tick'} {metricLabel(info.value)}{mode !== 'average' ? ` · tick ${info.tick}` : ''}</p>
-    <p>{percent.format(info.percent)}% of {scopeName()} {data.profile.locations ? 'mapped time' : 'measured object time'}{info.callerValue ? ` · Call source ${callerMetric(info.callerValue)}` : ''}</p>
+    <p>{percent.format(info.percent)}% of {registryId ? registryId : scopeName()} {data.profile.locations ? 'mapped time' : 'measured object time'}{mappedRoles({ caller: info.callerValue, host: info.hostValue }, callerMetric)}</p>
     {#if contextCoverage?.elapsed}
       <p>{percent.format(info.value * (mode === 'average' ? data.profile.ticks : 1) * 100 / contextCoverage.elapsed)}% of measured
         {period === 'all' ? ' tick + between-task' : period === 'between' ? ' between-task' : ' server-tick'} time{contextCoverage.partial ? ' · partial' : ''}</p>
@@ -1054,12 +1154,17 @@
     <p>Ticked chunks: {info.coveredChunks}/{info.totalChunks} ({percent.format(info.coverage * 100)}%) · {info.coverage >= 1 ? 'Full' : info.coverage > 0 ? 'Partial' : 'None'}</p>
     <p class="text-neutral-400">{mode === 'average' ? 'During recording' : `Tick ${info.tick}`} · Both sources</p>
     {#each info.hottest as { entry, value }}
-      {@const kind = !locations && tickOperation(entry.locationKind)}
-      {@const role = callSourceLabel(entry)}
-      <p class="mt-1 break-all text-neutral-300">{role ? `${role} · ` : ''}{entry.type}{kind ? ` · ${kind}` : ''}{role ? ` · (${entry.position.x}, ${entry.position.y}, ${entry.position.z})` : entry.locationKind === 'chunk' ? '' : ` · Y ${entry.position.y}`} · {role ? callerMetric(value) : metricLabel(value)}</p>
+      {@const kind = locations ? locationOperationLabel(entry) : tickOperation(entry.locationKind)}
+      {@const role = mapAttributionLabel(entry)}
+      {@const detail = registryId && !role && entry.locationDetail ? describeLocation(entry, undefined, false) : undefined}
+      <p class="mt-1 break-all text-neutral-300">{role ? `${role} · ` : ''}{detail?.title ?? entry.type}{kind ? ` · ${kind}` : ''}{role ? ` · (${entry.position.x}, ${entry.position.y}, ${entry.position.z})` : entry.locationKind === 'chunk' ? '' : ` · Y ${entry.position.y}`} · {role ? callerMetric(value) : metricLabel(value)}</p>
+      {#if detail?.details.length}<p class="break-all text-neutral-400">{detail.details.join(' · ')}</p>{/if}
+      {#if entry.locationAttribution === 'host' && entry.locationDetail?.item}<p class="break-all text-neutral-400">Associated item {entry.locationDetail.item}</p>{/if}
+      {#if entry.locationKind === 'registry_port_host' && entry.locationDetail?.portKey}<p class="break-all text-neutral-400">Port type {entry.locationDetail.portKey}</p>{/if}
+      {#if entry.locationAttribution === 'host' && entry.locationDetail?.component}<p class="break-all text-neutral-400">Component {entry.locationDetail.component}</p>{/if}
     {/each}
     {#each attributedHotspots.slice(0, 3) as { entry, nanos }}
-      {@const role = callSourceLabel(entry)}
+      {@const role = mapAttributionLabel(entry)}
       <p class="mt-1 break-all text-neutral-300">{role ? `${role} · ` : ''}{shortOperation(entry.locationOperation ?? entry.type)}
         {entry.locationHandler ? ` · ${shortOperation(entry.locationHandler)}` : ''} · {metricLabel(nanos)}</p>
     {/each}
@@ -1114,17 +1219,17 @@
   <div bind:this={menu} role="menu" aria-label="Map actions" class="map-menu" style:left={`${Math.max(4, context.x)}px`} style:top={`${Math.max(4, context.y)}px`}
     style:max-height={`calc(100vh - ${Math.max(4, context.y) + 4}px)`}>
     <a role="menuitem" class="menu-action" href={mapIndividualUrl(base, dimension, source, context.rects, mode === 'peak' ? 'tick' : mode, contextTick,
-      locations ? period : undefined, selectedHandler ? workKey : undefined)}>Open Individual</a>
+      locations ? period : undefined, selectedHandler ? workKey : undefined, registryId)}>Open Individual</a>
     <a role="menuitem" class="menu-action" href={mapIndividualUrl(`${base}/aggregated`, dimension, source, context.rects,
-      mode === 'peak' ? 'tick' : mode, contextTick, locations ? period : undefined, selectedHandler ? workKey : undefined)}>Open in Aggregate</a>
+      mode === 'peak' ? 'tick' : mode, contextTick, locations ? period : undefined, selectedHandler ? workKey : undefined, registryId)}>Open in Aggregate</a>
     {#if selectionWork.length && !selectedHandler}
       <details>
         <summary class="menu-action">Recorded work</summary>
         <a role="menuitem" class="menu-action" href={mapIndividualUrl(base, dimension, source, context.rects,
-          mode === 'peak' ? 'tick' : mode, contextTick, period, '*')}>All operations at selection</a>
+          mode === 'peak' ? 'tick' : mode, contextTick, period, '*', registryId)}>All operations at selection</a>
         {#each selectionWork as [key, { title, nanos }]}
           <a role="menuitem" class="menu-action break-all" {title} href={mapIndividualUrl(base, dimension, source, context.rects,
-            mode === 'peak' ? 'tick' : mode, contextTick, period, key)}>{shortOperation(title)} · {metricLabel(nanos)}</a>
+            mode === 'peak' ? 'tick' : mode, contextTick, period, key, registryId)}>{shortOperation(title)} · {metricLabel(nanos)}</a>
         {/each}
       </details>
     {/if}
@@ -1151,7 +1256,7 @@
         </details>
       {/if}
     {/if}
-    {#if teleport}<button role="menuitem" class="menu-action" title={teleport.y === '~' ? 'Keep your current Y' : `${teleportEntry?.locationAttribution === 'caller' ? 'Call source' : 'Recorded'} Y ${teleport.y}`}
+    {#if teleport}<button role="menuitem" class="menu-action" title={teleport.y === '~' ? 'Keep your current Y' : `${teleportEntry && mapAttributionLabel(teleportEntry) || 'Recorded'} Y ${teleport.y}`}
       on:click={() => { copyTPCommand(dimension, teleport); context = null; }}>Copy teleport command</button>{/if}
     <button role="menuitem" class="menu-action" disabled={!selection.length} on:click={clearSelection}>Clear selection</button>
   </div>
@@ -1182,6 +1287,7 @@
   .map-viewport { @apply relative min-h-0 w-full flex-1 overflow-hidden rounded-md border border-neutral-700; touch-action: none; cursor: grab; }
   .map-viewport:active { cursor: grabbing; }
   .map-viewport:focus-visible { @apply outline outline-2 outline-offset-1 outline-neutral-300; }
+  .device-marker { @apply pointer-events-none absolute h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white; box-shadow: 0 0 0 2px #171717; }
   .map-tooltip { @apply pointer-events-none fixed z-40 w-80 max-w-[calc(100vw-1rem)] rounded-lg border border-neutral-600 bg-neutral-950/95 p-3 text-xs leading-relaxed text-neutral-100 shadow-xl; }
   .map-menu { @apply fixed z-50 min-w-56 max-w-[calc(100vw-0.5rem)] overflow-y-auto rounded-lg border border-neutral-600 bg-neutral-950 p-1 text-sm shadow-xl; }
   .menu-action { @apply block w-full rounded px-3 py-2 text-left enabled:hover:bg-neutral-700 hover:bg-neutral-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-neutral-300 disabled:opacity-40; }

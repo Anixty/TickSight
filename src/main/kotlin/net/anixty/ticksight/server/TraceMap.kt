@@ -15,6 +15,35 @@ class TraceMap(
 
     data class MapKey(val className: String, val classMethod: String)
 
+    internal fun addBudgeted(stack: List<StackTraceElement>, baseBytes: Long, reserve: (Long) -> Boolean): Boolean {
+        if (stack.isEmpty()) return false
+        var parent = this
+        var bytes = baseBytes
+        for (i in stack.lastIndex - 1 downTo 0) {
+            val el = stack[i]
+            val child = parent.children[MapKey(el.className, el.methodName)]
+            if (child == null) {
+                bytes += (i + 1L) * 384L
+                break
+            }
+            parent = child
+        }
+        if (!reserve(bytes)) return false
+        add(stack.asReversed().iterator())
+        return true
+    }
+
+    internal fun merge(other: TraceMap) {
+        if (count == 0) {
+            className = other.className
+            methodName = other.methodName
+        }
+        count += other.count
+        for ((key, child) in other.children) {
+            children.getOrPut(key) { TraceMap(child.className, child.methodName) }.merge(child)
+        }
+    }
+
     fun add(stackTrace: List<StackTraceElement>) {
         val traces = stackTrace.asReversed().iterator()
         while (traces.hasNext()) {

@@ -10,7 +10,8 @@ public final class LocationMappingRegression {
     public static void main(String[] args) throws Exception {
         try (var named = new JarFile(args[0]); var intermediary = new JarFile(args[1])) {
             for (String owner : new String[]{"class_1297", "class_1309", "class_1937", "class_3218", "class_2818",
-                    "class_3225", "class_3215", "class_2818$class_5563", "class_3610", "class_4970$class_4971"}) {
+                    "class_3225", "class_3215", "class_2818$class_5563", "class_3610", "class_4970$class_4971",
+                    "class_3222", "class_2248", "class_3193"}) {
                 String raw = "net/minecraft/" + owner;
                 String canonical = LocationSymbols.type(raw);
                 Set<String> expected = hooks(named, canonical), actual = hooks(intermediary, raw);

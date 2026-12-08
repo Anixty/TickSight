@@ -2,6 +2,12 @@ package net.anixty.ticksight.server
 
 import kotlinx.serialization.Serializable
 import net.anixty.ticksight.agent.LocationRecorder
+import net.anixty.ticksight.agent.FaceSlotHosts
+import net.anixty.ticksight.agent.RegistryPortHosts
+import net.anixty.ticksight.agent.PositionedNodes
+import net.anixty.ticksight.agent.PositionedNodeItems
+import net.anixty.ticksight.agent.SidedStateDispatch
+import net.minecraft.core.Holder
 import net.anixty.ticksight.agent.LocationRecorder.*
 import net.anixty.ticksight.agent.SpatialContracts
 import net.anixty.ticksight.util.locationId
@@ -20,7 +26,11 @@ import net.minecraft.world.level.Level
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerChunkCache
+import net.minecraft.world.Container
+import net.minecraft.world.WorldlyContainer
 import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.player.Inventory
+import net.minecraft.world.item.Item
 import net.minecraft.world.level.BlockEventData
 import net.minecraft.world.level.LevelAccessor
 import net.minecraft.world.level.block.Block
@@ -49,8 +59,35 @@ data class LocationsReport(
     val phases: PhaseReport? = null,
     val spatialGain: List<SpatialGain> = emptyList(),
     val uninstrumentedReceiverTypes: Int = 0,
-    val memoryCutoff: MemoryCutoff? = null
+    val memoryCutoff: MemoryCutoff? = null,
+    val logicalOwners: List<OwnerCoverage> = emptyList(),
+    val logicalOwnerOverflow: Boolean = false,
+    val dispatchGroups: List<DispatchGroup> = emptyList(),
+    val dispatchManagers: List<DispatchManager> = emptyList(),
+    val dispatchGroupOverflow: Boolean = false
 ) {
+    @Serializable
+    data class DispatchGroup(val id: Int, val type: String, val serviceId: Int, val serviceType: String, val operation: String,
+                             val totalNanos: Long, val unresolvedNanos: Long, val subscribers: SubscriberSnapshot? = null)
+
+    @Serializable
+    data class SubscriberSnapshot(val complete: Boolean, val observedRecipients: Int?, val devices: List<SubscriberDevice>)
+
+    @Serializable
+    data class SubscriberDevice(val dimension: String, val x: Int, val y: Int, val z: Int, val label: String,
+                                val side: String?, val recipients: Int)
+
+    @Serializable
+    data class DispatchManager(val id: Int, val anchors: List<ObservedPosition>, val anchorsTruncated: Boolean = false)
+
+    @Serializable
+    data class ObservedPosition(val dimension: String, val x: Int, val y: Int, val z: Int)
+
+    @Serializable
+    data class OwnerCoverage(val id: Int, val type: String, val targetDimension: String?,
+                             val betweenTicks: Boolean, val ticks: List<Coverage>, val contextDimension: String? = null,
+                             val hostDimension: String? = null)
+
     @Serializable
     data class MemoryCutoff(val reservedBytes: Long, val requestedBytes: Long, val limitBytes: Long)
 
@@ -68,7 +105,9 @@ data class LocationsReport(
         val unknownNanos: Long,
         val outsideNanos: Long,
         val partial: Boolean,
-        val callerNanos: Long = 0
+        val callerNanos: Long = 0,
+        val contextNanos: Long = 0,
+        val hostNanos: Long = 0
     )
 
     @Serializable
@@ -131,6 +170,7 @@ internal class LocationProfile(
     private val lookupBlocks = IdentityHashMap<Block, String>()
     private val lookupFluids = IdentityHashMap<Fluid, String>()
     private val lookupBlockEntities = IdentityHashMap<BlockEntityType<*>, String>()
+    private val itemIds = IdentityHashMap<Item, String>()
     private var lastChunkDimension: ResourceKey<Level>? = null
     private var lastChunk = 0L
     private var lastMembership = ChunkMembership.OUTSIDE
@@ -159,23 +199,107 @@ internal class LocationProfile(
     }
 
     override fun receiver(receiver: Any?): Point? = when (receiver) {
-        is BlockEntity -> canonicalLevel(receiver.level)?.let {
-            block(it, receiver.blockPos, "block_entity", cachedTypeName(lookupBlockEntities, receiver.type) {
-                BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(receiver.type).toString()
-            })
-        }
-        is Entity -> entity(receiver)
+        is BlockEntity -> attachedBlockPoint(receiver)
+        is Entity -> attachedLevel(receiver)?.let { entity(receiver, it) }
         else -> null
     }
 
     override fun mayBeReceiver(receiver: Any?): Boolean = receiver is Entity || receiver is BlockEntity
+
+    override fun blockMemberHost(owner: Any?, member: Any?): Point? {
+        val p = attachedBlockPoint(owner as? BlockEntity ?: return null)?.takeIf { it.included() } ?: return null
+        return Point(p.dimension(), p.x(), p.y(), p.z(), BLOCK_MEMBER_HOST, p.label(), null, null, true,
+            LookupDetail(null, null, p.lookup()?.block(), p.label(), null, member?.javaClass?.name, null))
+    }
+
+    override fun portHost(port: Any?): Point? {
+        val match = RegistryPortHosts.match(port) ?: return null
+        val host = match.host() as? BlockEntity ?: return null
+        val pos = match.position() as? BlockPos ?: return null
+        if (pos is BlockPos.MutableBlockPos || host.blockPos != pos) return null
+        val side = match.side() as? Direction ?: return null
+        val holder = match.key() as? Holder.Reference<*> ?: return null
+        if (!holder.isBound) return null
+        val key = holder.unwrapKey().orElse(null)?.locationId()?.toString() ?: return null
+        val p = attachedBlockPoint(host)?.takeIf { it.included() } ?: return null
+        return Point(p.dimension(), p.x(), p.y(), p.z(), REGISTRY_PORT_HOST, p.label(), null, null, true,
+            LookupDetail(null, side.serializedName, p.lookup()?.block(), p.label(), null, null, null, key))
+    }
+
+    override fun positionedNode(network: Any?, level: Any?, tuple: Any?): Point? {
+        val world = canonicalLevel(level) ?: return null
+        val match = PositionedNodes.match(network, tuple, BlockPos::class.java) ?: return null
+        val pos = match.position() as? BlockPos ?: return null
+        if (pos is BlockPos.MutableBlockPos) return null
+        val chunk = world.chunkSource.getChunkNow(pos.x shr 4, pos.z shr 4) ?: return null
+        val host = chunk.blockEntities[pos] ?: return null
+        if (host.isRemoved || host.level !== world || host.blockPos != pos || !PositionedNodes.contains(host, match.node())) return null
+        val candidate = PositionedNodeItems.candidate(network, match.node(), ResourceLocation::class.java)
+        val key = candidate?.key() as? ResourceLocation
+        val item = key?.let { BuiltInRegistries.ITEM.getOptional(it).orElse(null) }
+            ?.takeIf { BuiltInRegistries.ITEM.getKey(it) == key && PositionedNodeItems.matchesItem(it, candidate) }
+        return networkHost(host, POSITIONED_NODE_HOST, null, match.node(), item)
+    }
+
+    override fun sidedStateHost(container: Any?, side: Any?, callback: Any?): Point? {
+        val face = side as? Direction ?: return null
+        val match = SidedStateDispatch.match(container, callback) ?: return null
+        val host = match.host() as? BlockEntity ?: return null
+        return networkHost(host, SIDED_STATE_HOST, face, callback, match.item())
+    }
+
+    private fun networkHost(host: BlockEntity, kind: String, face: Direction?, component: Any?, item: Any?): Point? {
+        val p = attachedBlockPoint(host)?.takeIf { it.included() } ?: return null
+        val detail = LookupDetail(null, face?.serializedName, p.lookup()?.block(), p.label(), null,
+            component?.javaClass?.name, registeredItem(item))
+        return Point(p.dimension(), p.x(), p.y(), p.z(), kind, p.label(), null, null, true, detail)
+    }
+
+    override fun faceSlotHost(component: Any?): Point? {
+        if (component == null) return null
+        val match = FaceSlotHosts.match(component) ?: return null
+        val host = match.host() as? BlockEntity ?: return null
+        val side = match.side() as? Direction ?: return null
+        val p = receiver(host)?.takeIf { it.included() } ?: return null
+        val itemId = registeredItem(match.associatedItem())
+        return Point(p.dimension(), p.x(), p.y(), p.z(), FACE_SLOT_HOST, p.label(), null, null, true,
+            LookupDetail(null, side.serializedName, p.lookup()?.block(), p.label(), null, component.javaClass.name, itemId))
+    }
+
+    private fun registeredItem(value: Any?): String? =
+        (value as? Item)?.let {
+            val items = BuiltInRegistries.ITEM
+            itemIds[it] ?: if (items.byId(items.getId(it)) === it)
+                cachedTypeName(itemIds, it) { items.getKey(it).toString() } else null
+        }
+
+    // A loader inventory wrapper operates on this particular container. Resolve it at use time:
+    // a detached inventory, a compound inventory, or an arbitrary subclass has no proven XYZ.
+    private val inventoryAccess = object : ClassValue<LocationGetter>() {
+        override fun computeValue(type: Class<*>): LocationGetter = when (type.name) {
+            "net.neoforged.neoforge.items.wrapper.InvWrapper", "net.minecraftforge.items.wrapper.InvWrapper",
+            "net.neoforged.neoforge.items.VanillaHopperItemHandler", "net.minecraftforge.items.VanillaHopperItemHandler" ->
+                LocationGetter.method(type, "getInv", Container::class.java)
+            "net.neoforged.neoforge.items.wrapper.SidedInvWrapper", "net.minecraftforge.items.wrapper.SidedInvWrapper" ->
+                LocationGetter.field(type, "inv", WorldlyContainer::class.java.name)
+            else -> LocationGetter.MISSING
+        }
+    }
+
+    override fun storageTarget(endpoint: Any?): Point? {
+        if (endpoint == null) return null
+        val inventory = inventoryAccess.get(endpoint.javaClass).read(endpoint) as? Container ?: return null
+        val owner = if (inventory is Inventory) inventory.player.takeIf { it.inventory === inventory } else inventory
+        val p = receiver(owner) ?: return null
+        return Point(p.dimension(), p.x(), p.y(), p.z(), "inventory", p.label(), p.entityId(), p.entityUuid(), p.included(), p.lookup())
+    }
 
     override fun sameReceiverPoint(receiver: Any?, point: Point): Boolean {
         if (point.y() == null) return false
         return when (receiver) {
             is Entity -> {
                 if (point.kind() != "entity" || point.entityId() != receiver.id || point.entityUuid() != receiver.stringUUID) return false
-                val level = canonicalLevel(receiver.level()) ?: return false
+                val level = attachedLevel(receiver) ?: return false
                 val pos = receiver.blockPosition()
                 val selected = target === ProfileTarget.AllObjects || (target as? ProfileTarget.EntityTarget)?.entity === receiver
                 val included = selected && inArea(level, receiver.x, receiver.y, receiver.z)
@@ -184,9 +308,11 @@ internal class LocationProfile(
             is BlockEntity -> {
                 if (point.kind() != "block_entity") return false
                 val level = canonicalLevel(receiver.level) ?: return false
+                val chunk = attachedChunk(level, receiver) ?: return false
                 val pos = receiver.blockPos
                 val type = lookupBlockEntities[receiver.type] ?: return false
                 samePoint(point, level, pos, includedBlock(level, pos)) && point.label() == type
+                    && (point.lookup()?.block() ?: type) == blockName(chunk.getBlockState(pos).block)
             }
             else -> false
         }
@@ -197,10 +323,32 @@ internal class LocationProfile(
             && point.z() == pos.z && point.included() == included
 
     override fun locate(kind: Int, receiver: Any?, first: Any?, second: Any?, world: Any?): Point? {
-        if (kind == ENTITY) return entity(first as? Entity ?: return null)
+        if (kind == DISPATCHED_ENTITY) {
+            val actor = receiver as? Entity ?: return null
+            val level = attachedLevel(actor) ?: return null
+            if (level !== first) return null
+            val p = entity(actor, level).takeIf { it.included() } ?: return null
+            return Point(p.dimension(), p.x(), p.y(), p.z(), ENTITY_DISPATCH_CONTEXT, p.label(), p.entityId(), p.entityUuid(), true)
+        }
+        if (kind == TICKER_TARGET) {
+            val entity = receiver as? BlockEntity ?: return null
+            if (entity.level !== first || entity.blockPos != second) return null
+            return this.receiver(entity)
+        }
+        if (kind == EXPLICIT_BLOCK_OPERATION) {
+            val level = canonicalLevel(first) ?: return null
+            val pos = second as? BlockPos ?: return null
+            val state = receiver as? BlockState ?: return null
+            return block(level, pos, "block_operation", blockName(state.block))
+        }
+        if (kind == ENTITY) {
+            val ticking = first as? Entity ?: return null
+            val level = canonicalLevel(receiver) ?: return null
+            return if (ticking.level() === level) entity(ticking, level) else null
+        }
         if (kind == ENTITY_OPERATION) {
             val target = receiver as? Entity ?: return null
-            return entity(target)
+            return attachedLevel(target)?.let { entity(target, it) }
         }
 
         // A spatial operation's own receiver or parameter supplies its dimension.
@@ -252,7 +400,11 @@ internal class LocationProfile(
                 "block_interaction", "Block interaction")
             BLOCK_ENTITY -> {
                 val ticker = receiver as? TickingBlockEntity ?: return null
-                block(level, ticker.pos, "block_entity", ticker.type)
+                val pos = ticker.pos
+                val entity = first as? BlockEntity
+                if (entity != null && entity.blockPos == pos)
+                    attachedBlockPoint(entity)?.let { return it }
+                block(level, pos, "block_entity", ticker.type)
             }
             BLOCK_EVENT -> {
                 val event = first as? BlockEventData ?: return null
@@ -277,6 +429,26 @@ internal class LocationProfile(
 
     private fun canonicalLevel(target: Any?): ServerLevel? =
         (target as? ServerLevel)?.takeIf { server.getLevel(it.dimension()) === it }
+
+    private fun attachedLevel(entity: Entity): ServerLevel? =
+        canonicalLevel(entity.level())?.takeIf { !entity.isRemoved && it.getEntity(entity.id) === entity }
+
+    private fun attachedChunk(level: ServerLevel, entity: BlockEntity): LevelChunk? {
+        if (entity.isRemoved) return null
+        val pos = entity.blockPos
+        val chunk = level.chunkSource.getChunkNow(pos.x shr 4, pos.z shr 4) ?: return null
+        return chunk.takeIf { it.blockEntities[pos] === entity }
+    }
+
+    private fun attachedBlockPoint(entity: BlockEntity): Point? {
+        val level = canonicalLevel(entity.level) ?: return null
+        val chunk = attachedChunk(level, entity) ?: return null
+        val pos = entity.blockPos
+        val type = cachedTypeName(lookupBlockEntities, entity.type) { BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(entity.type).toString() }
+        val placed = blockName(chunk.getBlockState(pos).block)
+        val detail = if (placed == type) null else LookupDetail(null, null, placed, type, null)
+        return block(level, pos, "block_entity", type, detail)
+    }
 
     private fun blockName(block: Block) = cachedTypeName(lookupBlocks, block) { BuiltInRegistries.BLOCK.getKey(block).toString() }
     private fun fluidName(fluid: Fluid) = cachedTypeName(lookupFluids, fluid) { BuiltInRegistries.FLUID.getKey(fluid).toString() }
@@ -356,8 +528,7 @@ internal class LocationProfile(
 
     private fun side(context: Any?): String? = (context as? Direction)?.serializedName
 
-    private fun entity(entity: Entity): Point? {
-        val level = canonicalLevel(entity.level()) ?: return null
+    private fun entity(entity: Entity, level: ServerLevel): Point {
         val pos = entity.blockPosition()
         val selected = target === ProfileTarget.AllObjects || (target as? ProfileTarget.EntityTarget)?.entity === entity
         return Point(dimensionName(level), pos.x, pos.y, pos.z, "entity",
@@ -416,17 +587,38 @@ internal class LocationProfile(
         val entities: Map<ResourceLocation, List<ProfilingData.Entry>>
     )
 
-    fun report() = LocationReportEncoder.encode(recorder.result(), area != null || target !== ProfileTarget.AllObjects, lateClasses())
+    private val scoped get() = area != null || target !== ProfileTarget.AllObjects
+    private val sampledRows = IdentityHashMap<Any, TraceMap>()
+
+    // The sampler alone writes these trees. Export joins that thread before reading them.
+    fun sample(serverThread: Thread, global: TraceMap) {
+        val cursor = recorder.sampleCursor()
+        if (scoped && cursor == null) return
+        val stack = serverThread.stackTrace.asList()
+        val row = cursor?.let(recorder::confirmSample)?.takeUnless {
+            stack.any { frame -> frame.className == LocationRecorder::class.java.name }
+        }
+        if (scoped && row == null) return
+        if (!global.addBudgeted(stack, 0, recorder::reserveSampleStorage) || row == null) return
+        val existing = sampledRows[row]
+        val trace = existing ?: TraceMap()
+        if (trace.addBudgeted(stack, if (existing == null) 256L else 0L, recorder::reserveSampleStorage) && existing == null)
+            sampledRows[row] = trace
+    }
+
+    fun report() = LocationReportEncoder.encode(recorder.result(), scoped, lateClasses(), sampledRows)
 }
 
 internal object LocationReportEncoder {
-    private data class Sample(var nanos: Long = 0, var calls: Int = 0)
+    private data class Sample(var nanos: Long = 0, var calls: Int = 0, var trace: TraceMap? = null)
     private class CoverageSum {
         var elapsed = 0L
         var partial = false
         val nanos = HashMap<String, Long>()
     }
     private data class PhaseKey(val phase: String, val name: String?, val resolved: Boolean, val betweenTicks: Boolean, val dispatchRoot: String?)
+    private data class OwnerKey(val owner: LogicalOwner, val target: String?, val context: String?, val host: String?, val betweenTicks: Boolean)
+    private class ServiceTime(var total: Long = 0, var unresolved: Long = 0)
     private data class MapPoint(val point: Point, val caller: Boolean, val targetDimension: String? = null)
     private data class PhasePoint(val location: MapPoint, val operation: String?)
     private class PhaseSum {
@@ -445,12 +637,15 @@ internal object LocationReportEncoder {
         var newChunk = 0L
     }
 
-    fun encode(result: Report, scoped: Boolean, lateClasses: LateClassCoverage): LocationProfile.Export {
+    @JvmOverloads
+    fun encode(result: Report, scoped: Boolean, lateClasses: LateClassCoverage, sampledRows: Map<Any, TraceMap> = emptyMap()): LocationProfile.Export {
         val ticks = sortedMapOf<Int, CoverageSum>()
         val between = sortedMapOf<Int, CoverageSum>()
         val places = LinkedHashMap<MapPoint, MutableMap<Int, Sample>>()
         val betweenPlaces = LinkedHashMap<MapPoint, MutableMap<Int, Sample>>()
         val phases = LinkedHashMap<PhaseKey, PhaseSum>()
+        val owners = LinkedHashMap<OwnerKey, MutableMap<Int, CoverageSum>>()
+        val serviceTimes = LinkedHashMap<ServiceGroup, ServiceTime>()
         val tickGain = sortedMapOf<Int, GainSum>()
         val betweenGain = sortedMapOf<Int, GainSum>()
         val queueSources = ArrayList<LocationsReport.QueueSource>()
@@ -467,15 +662,31 @@ internal object LocationReportEncoder {
             }
             totals.elapsed += window.elapsedNanos()
             totals.partial = totals.partial || window.partial()
-            for (work in window.work()) {
+            for ((rowIndex, work) in window.work().withIndex()) {
+                val trace = if (sampledRows.isEmpty()) null else sampledRows[LocationRecorder.sampleKey(window, rowIndex)]
                 // The position is a whole column intersecting a finer selection. Its membership is unresolved.
                 val granularity = if (work.point()?.kind() == SCOPE_OVERLAP) "unknown" else work.granularity()
-                totals.nanos.merge(granularity, work.nanos(), Long::plus)
+                val point = work.point()
+                val contextOnly = point?.kind() == WORLD_CONTEXT
+                val host = point?.takeIf { mappedContext(it) }
+                val targetDimension = point?.dimension()?.takeUnless { contextOnly || host != null }
+                countSpatial(totals, work, granularity)
                 val location = when (granularity) {
                     "exact", "chunk" -> MapPoint(work.point(), false)
-                    else -> work.callerPoint()?.let { MapPoint(it, true, work.point()?.dimension()) }
+                    else -> host?.let { MapPoint(it, false) } ?: work.callerPoint()?.let { MapPoint(it, true, targetDimension) }
                 }
-                if (location?.caller == true) totals.nanos.merge("caller", work.nanos(), Long::plus)
+                val owner = work.logicalOwner()
+                val service = work.serviceGroup()
+                if (service != null && work.nanos() > 0 && (!scoped || location?.point?.included() == true)) {
+                    val time = serviceTimes.getOrPut(service, ::ServiceTime)
+                    time.total += work.nanos()
+                    if (location == null) time.unresolved += work.nanos()
+                }
+                if (owner != null && work.nanos() > 0) {
+                    val key = OwnerKey(owner, targetDimension, point?.dimension()?.takeIf { contextOnly }, host?.dimension(), window.betweenTicks())
+                    val rows = owners.getOrPut(key) { sortedMapOf() }
+                    count(rows.getOrPut(number, ::CoverageSum), work, granularity, window.partial())
+                }
                 recordGain(gain, work)
                 if (work.phase() != null && work.nanos() > 0) {
                     val handler = work.handler()
@@ -484,26 +695,25 @@ internal object LocationReportEncoder {
                     if (phase.sample.isEmpty() && handler != null) phase.sample = handler.sample()
                     val part = phase.ticks.getOrPut(number, ::CoverageSum)
                     count(part, work, granularity, window.partial())
-                    val point = work.point()
-                    if (point != null && granularity == "world") {
+                    if (point != null && (granularity == "world" || contextOnly)) {
                         val world = phase.worlds.getOrPut(point.dimension()) { sortedMapOf() }
                         count(world.getOrPut(number, ::CoverageSum), work, granularity, window.partial())
                     }
                     if (location != null) {
                         val spatial = phase.places.getOrPut(PhasePoint(location, work.operation())) { sortedMapOf() }
-                        addSample(spatial.getOrPut(number, ::Sample), work)
+                        addSample(spatial.getOrPut(number, ::Sample), work, trace)
                     }
                 }
                 if (location == null) continue
                 val rows = if (window.betweenTicks()) betweenPlaces else places
                 val sample = rows.getOrPut(location) { sortedMapOf() }.getOrPut(number, ::Sample)
-                addSample(sample, work)
+                addSample(sample, work, trace)
             }
         }
         fun coverage(rows: Map<Int, CoverageSum>) = rows.map { (tick, value) ->
             fun nanos(kind: String) = value.nanos[kind] ?: 0
             LocationsReport.Coverage(tick, value.elapsed, nanos("exact"), nanos("chunk"), nanos("world"),
-                nanos("unknown"), nanos("outside"), value.partial, nanos("caller"))
+                nanos("unknown"), nanos("outside"), value.partial, nanos("caller"), nanos("context"), nanos("host"))
         }
         val (blocks, entities) = entries(places)
         val (extraBlocks, extraEntities) = entries(betweenPlaces)
@@ -517,9 +727,35 @@ internal object LocationReportEncoder {
         val memoryCutoff = result.memoryCutoff()?.let {
             LocationsReport.MemoryCutoff(it.reservedBytes(), it.requestedBytes(), it.limitBytes())
         }
+        // A subscriber inside a scoped selection can identify a service even when its shared work has no local cost.
+        val snapshots = result.serviceSubscribers()
+        for ((service, snapshot) in snapshots) {
+            if (!scoped || snapshot.devices().isNotEmpty()) serviceTimes.getOrPut(service, ::ServiceTime)
+        }
+        val groups = serviceTimes.map { (service, time) ->
+            val subscribers = snapshots[service]?.let { snapshot ->
+                LocationsReport.SubscriberSnapshot(!scoped && snapshot.complete(), snapshot.observedRecipients().takeUnless { scoped },
+                    snapshot.devices().map { device ->
+                        val position = device.point()
+                        LocationsReport.SubscriberDevice(position.dimension(), position.x(), position.y(), position.z(),
+                            device.label(), device.side(), device.recipients())
+                    })
+            }
+            LocationsReport.DispatchGroup(service.managerId(), service.managerType(), service.serviceId(), service.serviceType(),
+                service.operation(), time.total, time.unresolved, subscribers)
+        }
+        val visibleManagers = groups.mapTo(HashSet()) { it.id }
+        val managers = result.serviceAnchors().filterKeys { it in visibleManagers }.map { (id, observed) ->
+            LocationsReport.DispatchManager(id, observed.points().map {
+                LocationsReport.ObservedPosition(it.dimension(), it.x(), it.y(), it.z())
+            }, observed.truncated())
+        }
         return LocationProfile.Export(LocationsReport(scoped, coverage(ticks), coverage(between),
             extraBlocks, extraEntities, result.hooks(), result.skippedClasses(), result.cutoff(), queueSources, lateClasses,
-            phaseReport, spatialGain, result.uninstrumentedReceiverTypes(), memoryCutoff),
+            phaseReport, spatialGain, result.uninstrumentedReceiverTypes(), memoryCutoff,
+            owners.map { (key, rows) -> LocationsReport.OwnerCoverage(key.owner.id(), key.owner.type(), key.target,
+                key.betweenTicks, coverage(rows), key.context, key.host) }, result.logicalOwnerOverflow(),
+            groups, managers, result.serviceGroupOverflow()),
             blocks.mapKeys { ResourceLocation.tryParse(it.key)!! },
             entities.mapKeys { ResourceLocation.tryParse(it.key)!! })
     }
@@ -530,7 +766,7 @@ internal object LocationReportEncoder {
     }
 
     private fun recordGain(gain: GainSum, work: Work) {
-        val previous = work.previousPoint()?.takeIf { it.included() }
+        val previous = work.previousPoint()?.takeIf { it.included() && !mappedContext(it) }
         if (work.granularity() == "exact") {
             gain.outsideExact += work.nanos() - work.tickerNanos()
             val next = work.point()
@@ -549,13 +785,20 @@ internal object LocationReportEncoder {
     private fun count(sum: CoverageSum, work: Work, granularity: String, partial: Boolean) {
         sum.elapsed += work.nanos()
         sum.partial = sum.partial || partial
-        sum.nanos.merge(granularity, work.nanos(), Long::plus)
-        if (work.callerPoint() != null) sum.nanos.merge("caller", work.nanos(), Long::plus)
+        countSpatial(sum, work, granularity)
     }
 
-    private fun addSample(sample: Sample, work: Work) {
+    private fun countSpatial(sum: CoverageSum, work: Work, granularity: String) {
+        sum.nanos.merge(granularity, work.nanos(), Long::plus)
+        if (work.callerPoint() != null) sum.nanos.merge("caller", work.nanos(), Long::plus)
+        if (work.point()?.kind() == WORLD_CONTEXT) sum.nanos.merge("context", work.nanos(), Long::plus)
+        if (mappedContext(work.point())) sum.nanos.merge("host", work.nanos(), Long::plus)
+    }
+
+    private fun addSample(sample: Sample, work: Work, trace: TraceMap?) {
         sample.nanos += work.nanos()
         sample.calls += work.calls()
+        if (trace != null) (sample.trace ?: TraceMap().also { sample.trace = it }).merge(trace)
     }
 
     private fun entries(rows: Map<MapPoint, Map<Int, Sample>>): Pair<Map<String, List<ProfilingData.Entry>>, Map<String, List<ProfilingData.Entry>>> {
@@ -576,6 +819,8 @@ internal object LocationReportEncoder {
         val firstTick = samples.keys.first()
         var sparseTicks: IntArray? = null
         var calls: MutableMap<Int, Int>? = null
+        var allStacks: TraceMap? = null
+        var tickStacks: MutableMap<Int, ProfilingData.SerializedTraceMap>? = null
         var total = 0.0
         var peak = 0L
         var index = 0
@@ -587,6 +832,11 @@ internal object LocationReportEncoder {
                 if (calls == null) calls = HashMap()
                 calls[index] = sample.calls
             }
+            sample.trace?.let {
+                (allStacks ?: TraceMap().also { tree -> allStacks = tree }).merge(it)
+                (tickStacks ?: HashMap<Int, ProfilingData.SerializedTraceMap>().also { map -> tickStacks = map })[index] =
+                    ProfilingData.SerializedTraceMap.create(it)
+            }
             times[index++] = sample.nanos
             total += sample.nanos
             peak = maxOf(peak, sample.nanos)
@@ -594,12 +844,17 @@ internal object LocationReportEncoder {
         val chunks = point.y() == null
         val pos = BlockPos(point.x() + if (chunks) 8 else 0, point.y() ?: 0, point.z() + if (chunks) 8 else 0)
         return ProfilingData.Entry(point.entityId(), pos, point.label(), total / times.size,
-            times.size, emptyTrace, peak, ProfilingData.TickHistory(firstTick, times, sparseTicks, calls.orEmpty()),
+            times.size, allStacks?.let(ProfilingData.SerializedTraceMap::create) ?: emptyTrace, peak,
+            ProfilingData.TickHistory(firstTick, times, sparseTicks, calls.orEmpty(), tickStacks.orEmpty()),
             entityUuid = point.entityUuid(), locationKind = point.kind(),
-            locationAttribution = if (location.caller) "caller" else null,
+            locationAttribution = when {
+                location.caller -> "caller"
+                mappedContext(point) -> "host"
+                else -> null
+            },
             locationTargetDimension = location.targetDimension,
             locationDetail = point.lookup()?.let {
-                ProfilingData.LocationDetail(it.api(), it.side(), it.block(), it.blockEntity(), it.entity())
+                ProfilingData.LocationDetail(it.api(), it.side(), it.block(), it.blockEntity(), it.entity(), it.component(), it.item(), it.portKey())
             })
     }
 }

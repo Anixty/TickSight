@@ -60,7 +60,20 @@ public final class AgentCancellationRegression {
         liveWorldStopAllowsAnotherPreparation();
         AgentPrepareConcurrencyRegression.run();
         LocationBindingRegression.run();
+        ServiceGroupRegression.run();
+        EntityDispatchRegression.run();
+        ServiceDispatchRegression.run();
+        SubscriberRegression.run();
+        SubscriberSafetyRegression.run();
+        SidedStateRegression.run();
+        FaceSlotHostRegression.run();
+        RegistryPortRegression.run();
+        PositionedNodeRegression.run();
+        FreshTransferRegression.run();
+        OwnedFaceMemberRegression.run();
         LocationCallerRegression.run();
+        LocationSampleRegression.run();
+        PositionedNodeItemsRegression.run();
         SchemaFailureCacheRegression.main(new String[0]);
         for (String test : new String[]{"before-registration", "bootstrap-wait", "bootstrap-in-flight",
                 "bulk-in-flight", "prepared", "restore-wait", "restore-in-flight", "late-in-flight",
@@ -85,7 +98,7 @@ public final class AgentCancellationRegression {
     }
 
     private static void shutdownCase(String test) throws Exception {
-        require(CallRecorder.apiVersion() == 26, "wrong shutdown bridge ABI");
+        require(CallRecorder.apiVersion() == 30, "wrong Locations bridge ABI");
         Fixture f = fixture(false);
         ACTIVE.set(f);
         f.loaded().set(new Class<?>[]{SyntheticMinecraftServer.class, ShutdownTarget.class});

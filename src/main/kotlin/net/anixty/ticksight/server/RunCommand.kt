@@ -82,11 +82,13 @@ internal enum class RunOption(
             else -> null
         }
 
-    fun conflictsWith(other: RunOption) = this != other && (scope && other.scope || group != null && group == other.group)
+    fun conflictsWith(other: RunOption) = this != other && (scope && other.scope ||
+        group != null && group == other.group && (group != Group.COLLECTION || this == CALLS || other == CALLS))
 
     fun canSuggest(seen: Set<RunOption>) =
         layer == null && this !in seen && seen.none(::conflictsWith) && (prerequisite?.let { it in seen } ?: true) &&
-            (this != NO_NEW_HOOKS || CALLS in seen || LOCATIONS in seen) && (this != SAMPLE || NO_NEW_HOOKS !in seen) &&
+            (this != NO_NEW_HOOKS || CALLS in seen || LOCATIONS in seen) &&
+            (this != SAMPLE || NO_NEW_HOOKS !in seen || LOCATIONS in seen) &&
             (disables.isEmpty() || !seen.flatMap { it.disables }.containsAll(disables))
 
     fun missingPrerequisite() = when (this) {

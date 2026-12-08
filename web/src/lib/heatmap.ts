@@ -1,7 +1,32 @@
-import type { InstanceEntry } from './types';
-import { callSourceLabel, entryValue, instanceTiming, profileCommand, type MapPeriod, type ValueMode } from './profiling';
+import type { Entry, InstanceEntry } from './types';
+import { mapAttributionLabel, entryValue, instanceTiming, profileCommand, type MapPeriod, type ValueMode } from './profiling';
 
 export type MapSource = 'all' | 'blocks' | 'entities';
+
+const resourceId = /^[a-z0-9_.-]+:[a-z0-9_./-]+$/;
+function registryIds(entry: Entry) {
+  const detail = entry.locationDetail;
+  return [entry.type, detail?.block, detail?.blockEntity, detail?.entity, detail?.api,
+    entry.locationAttribution === 'host' ? detail?.item : undefined,
+    entry.locationKind === 'registry_port_host' ? detail?.portKey : undefined]
+    .filter((id): id is string => !!id && resourceId.test(id));
+}
+
+export function matchesRegistryId(entry: Entry, filter: string) {
+  if (!filter) return true;
+  const namespace = filter.endsWith(':*') ? filter.slice(0, -1) : filter.endsWith(':') ? filter
+    : filter.includes(':') ? undefined : filter + ':';
+  return registryIds(entry).some(id => namespace ? id.startsWith(namespace) : id === filter);
+}
+
+export function mapRegistryIds(groups: readonly { entries: Entry[] }[]) {
+  const ids = new Set<string>();
+  for (const { entries } of groups) for (const entry of entries) for (const id of registryIds(entry)) {
+    ids.add(id);
+    ids.add(id.slice(0, id.indexOf(':') + 1));
+  }
+  return [...ids].sort();
+}
 export interface MapRect { minX: number; minZ: number; maxX: number; maxZ: number }
 export const mapSizes = [1, 16, 512] as const;
 export const mapNames = ['Block', 'Chunk', 'Region'];
@@ -152,7 +177,7 @@ export function mapTrackCommands(dimension: string, index: ReturnType<typeof spa
     const total = values.reduce((sum, value) => sum + value, 0);
     if (column.length) return column.map((entry, i) => {
       const identity = entry.entityUuid ? ` · ${entry.entityUuid}` : '';
-      const role = callSourceLabel(entry);
+      const role = mapAttributionLabel(entry);
       const label = `${role ? `${role} · ` : ''}${entry.type}${identity} · Y ${entry.position.y} · ${total > 0 ? (100 * values[i] / total).toFixed(1) : '0'}%`;
       return { label, command: profileCommand(dimension, entry, locations ? 'locations' : 'calls') };
     });
@@ -266,6 +291,7 @@ export interface MapSummary extends MapMetric {
   minY?: number; maxY?: number;
   recordedTicks?: number; recordedCalls: number;
   callerValue: number;
+  hostValue: number;
   hottest: { entry: InstanceEntry; value: number }[];
 }
 export interface MapBucket { rect: MapRect; entries: InstanceEntry[]; metric: MapMetric; coverage: number; order: number }
@@ -394,6 +420,8 @@ export function spatialIndex(entries: InstanceEntry[], source: MapSource, ticks:
     const recordedTicks = new Set<number>();
     const hottest: MapSummary['hottest'] = [];
     let firstCaller: MapSummary['hottest'][number] | undefined;
+    let firstHost: MapSummary['hottest'][number] | undefined;
+    let hostValue = 0;
     let callerValue = 0;
     let recordedCalls = 0;
     let blocks = 0;
@@ -417,13 +445,17 @@ export function spatialIndex(entries: InstanceEntry[], source: MapSource, ticks:
       if (entry.locationAttribution === 'caller') {
         callerValue += item.value;
         if (!firstCaller || item.value > firstCaller.value) firstCaller = item;
+      } else if (entry.locationAttribution === 'host') {
+        hostValue += item.value;
+        if (!firstHost || item.value > firstHost.value) firstHost = item;
       }
       hottest.push(item);
       hottest.sort((a, b) => b.value - a.value);
       if (hottest.length > 3) hottest.pop();
     }
     if (firstCaller && !hottest.includes(firstCaller)) hottest.push(firstCaller);
-    return { ...m, callerValue, objects: rows.length, blocks, entities: rows.length - blocks, columns: columns.size,
+    if (firstHost && !hottest.includes(firstHost)) hottest.push(firstHost);
+    return { ...m, callerValue, hostValue, objects: rows.length, blocks, entities: rows.length - blocks, columns: columns.size,
       coveredChunks, totalChunks, coverage: totalChunks ? coveredChunks / totalChunks : 0, minY, maxY,
       recordedTicks: history ? recordedTicks.size : undefined, recordedCalls, hottest };
   }
@@ -460,10 +492,11 @@ export function parseMapRects(params: URLSearchParams): MapRect[] {
 }
 
 export function mapIndividualUrl(base: string, dimension: string, source: MapSource,
-  rects: MapRect[], mode: ValueMode, tick: number, period?: MapPeriod, work?: string) {
+  rects: MapRect[], mode: ValueMode, tick: number, period?: MapPeriod, work?: string, registryId?: string) {
   const params = new URLSearchParams({ dimension, source, mode, tick: String(tick) });
   if (period) params.set('period', period);
   if (work) params.set('work', work);
+  if (registryId) params.set('registry', registryId);
   for (const r of rects) params.append('xz', [r.minX, r.minZ, r.maxX, r.maxZ].join(','));
   return `${base}?${params}`;
 }
