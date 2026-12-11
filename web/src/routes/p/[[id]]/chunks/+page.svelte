@@ -1,11 +1,14 @@
 <script lang="ts">
   import ResizableTable from '$lib/ResizableTable.svelte';
+  import { comparePositions, defaultTableSort, sortRows } from '$lib/tableSort';
   import { chunkTeleport } from '$lib/heatmap';
   import { copyTPCommand } from '$lib/utils';
   import { microseconds } from '$lib/profiling';
   import type { PageData } from '../$types';
 
   export let data: PageData;
+
+  let sort = defaultTableSort;
 
   $: chunkMap = data.entries.map(({ name, entries, rate }) => {
     let chunkList: Map<
@@ -23,12 +26,11 @@
       if (listEntry) listEntry.rate += entry.rate;
       else chunkList.set(key, { chunk: { x: cx, z: cz }, rate: entry.rate });
     }
-    const chunks = [...chunkList.values()].sort((a, b) => b.rate - a.rate);
-    return { name, chunks, rate, enabled: true };
+    return { name, chunks: [...chunkList.values()], rate, enabled: true };
   });
 </script>
 
-<ResizableTable tableId="chunks">
+<ResizableTable tableId="chunks" {sort} on:sort={({ detail }) => (sort = detail)}>
   {#each chunkMap as { name, chunks, rate, enabled }}
     <tbody>
     <tr class="tbl">
@@ -38,16 +40,19 @@
       <td></td>
     </tr>
     {#if enabled}
-      {#each chunks as entry}
+      {#each sortRows(chunks, sort.direction, (a, b) => sort.column === 'time'
+        ? a.rate - b.rate : comparePositions(a.chunk, b.chunk)) as entry}
         {@const { x, z } = entry.chunk}
+        {@const destination = chunkTeleport(x, z)}
         <tr style="font-size: 1em; border-bottom: 1px solid #404040;">
           <td style="padding-left: 2em;">({x}, {z})</td>
           <td>{microseconds(entry.rate)} μs/t</td>
           <td>
+            <span>({destination.x}, {destination.y}, {destination.z})</span>
             <button
               style="cursor: pointer; color: lightblue; display: inline-block;"
               title="Copy teleport to chunk center at your current Y"
-              on:click={() => copyTPCommand(name, chunkTeleport(x, z))}
+              on:click={() => copyTPCommand(name, destination)}
             >
               Visit
             </button>

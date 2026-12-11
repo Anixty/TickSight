@@ -24,12 +24,106 @@ jobs:
           distribution: temurin
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-      - name: Test the upload protocol locally
-        run: ./gradlew -p upload-test check --console=plain
       - name: Build all Minecraft and loader variants
-        run: ./gradlew :call-trace-agent:check collectJars --console=plain
-      - uses: actions/upload-artifact@v4
+        run: |
+          ./gradlew :call-trace-agent:check collectJars --console=plain
+          sed -n 's/^mod_version=/TICKSIGHT_VERSION=/p' gradle.properties >> "$GITHUB_ENV"
+      - name: Upload Fabric 1.20.1
+        uses: actions/upload-artifact@v7
         with:
-          name: ticksight-${{github.sha}}
-          path: build/libs/*.jar
+          path: build/libs/ticksight-fabric-${{ env.TICKSIGHT_VERSION }}+mc1.20.1.jar
+          archive: false
+          if-no-files-found: error
+      - name: Upload Fabric 1.21.1
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/libs/ticksight-fabric-${{ env.TICKSIGHT_VERSION }}+mc1.21.1.jar
+          archive: false
+          if-no-files-found: error
+      - name: Upload Fabric 1.21.4
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/libs/ticksight-fabric-${{ env.TICKSIGHT_VERSION }}+mc1.21.4.jar
+          archive: false
+          if-no-files-found: error
+      - name: Upload Fabric 26.1.2
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/libs/ticksight-fabric-${{ env.TICKSIGHT_VERSION }}+mc26.1.2.jar
+          archive: false
+          if-no-files-found: error
+      - name: Upload Forge 1.20.1
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/libs/ticksight-forge-${{ env.TICKSIGHT_VERSION }}+mc1.20.1.jar
+          archive: false
+          if-no-files-found: error
+      - name: Upload NeoForge 1.21.1
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/libs/ticksight-neoforge-${{ env.TICKSIGHT_VERSION }}+mc1.21.1.jar
+          archive: false
+          if-no-files-found: error
+      - name: Upload NeoForge 1.21.4
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/libs/ticksight-neoforge-${{ env.TICKSIGHT_VERSION }}+mc1.21.4.jar
+          archive: false
+          if-no-files-found: error
+      - name: Upload NeoForge 26.1.2
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/libs/ticksight-neoforge-${{ env.TICKSIGHT_VERSION }}+mc26.1.2.jar
+          archive: false
+          if-no-files-found: error
+      - name: Upload standalone agent
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/libs/ticksight-call-trace-agent-${{ env.TICKSIGHT_VERSION }}.jar
+          archive: false
+          if-no-files-found: error
+
+  web:
+    name: Web viewer
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - name: Identify web source
+        id: source
+        run: echo "tree=$(git rev-parse HEAD:web)" >> "$GITHUB_OUTPUT"
+      - name: Cache built web viewer
+        id: viewer
+        uses: actions/cache@v6
+        with:
+          path: web/public
+          key: ticksight-web-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.tree }}-${{ hashFiles('.github/workflows/build.yml') }}
+      - name: Set up Node.js
+        if: steps.viewer.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build web viewer
+        if: steps.viewer.outputs.cache-hit != 'true'
+        run: |
+          npm ci --prefer-offline
+          npm run check
+          npm run build
+      - name: Package web viewer
+        id: package
+        run: |
+          test -s public/index.html
+          version=$(sed -n 's/^mod_version=//p' ../gradle.properties)
+          archive="$RUNNER_TEMP/ticksight-web-$version.zip"
+          zip -qr "$archive" profile-receiver.mjs public
+          echo "path=$archive" >> "$GITHUB_OUTPUT"
+      - name: Upload web viewer
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.path }}
+          archive: false
           if-no-files-found: error

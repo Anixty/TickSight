@@ -3,6 +3,7 @@
   import { afterNavigate } from '$app/navigation';
   import { page } from '$app/stores';
   import type { Entry, Profile } from '$lib/types';
+  import { compareNames, defaultTableSort, sortRows, type TableSort } from '$lib/tableSort';
   import { entryInMapRects, parseMapRects, matchesRegistryId } from '$lib/heatmap';
   import { mapAttributionLabel, handlerInPeriod, instanceTiming, locationHandlerKey, locationHandlerLabel, locationOperationLabel, mappedHandlerEntries,
     microseconds, readMapPeriod, readTick, tickOperation } from '$lib/profiling';
@@ -55,15 +56,25 @@
         for (const rows of Object.values(source)) for (const entry of rows) add(entry, entry.rate * entry.ticks);
       }
     }
-    return [...aggregateMap.values()].sort((a, b) => b.duration - a.duration);
+    return [...aggregateMap.values()].map(row => ({ ...row, averageTime: row.duration / row.count }));
   }
 
+  type AggregateRow = ReturnType<typeof getAggregateData>[number];
+
+  function compare(a: AggregateRow, b: AggregateRow, column: TableSort['column']) {
+    if (column === 'name') return compareNames(a.type, b.type) || compareNames(a.operation ?? '', b.operation ?? '');
+    if (column === 'averageTime') return a.averageTime - b.averageTime;
+    return a.duration - b.duration;
+  }
+
+  let sort = defaultTableSort;
   let fromHeatmap = false;
   afterNavigate(({ from }) => { fromHeatmap = from?.route.id === '/p/[[id]]/heatmap'; });
   $: selection = mapSelection(data, $page.url.searchParams);
   $: unit = selection && !selection.perTick ? 'μs/t' : 'μs';
-  $: aggregates = getAggregateData(data.profile, selection);
-  $: total = aggregates.reduce((acc, { duration }) => acc + duration, 0);
+  $: rows = getAggregateData(data.profile, selection);
+  $: total = rows.reduce((acc, { duration }) => acc + duration, 0);
+  $: aggregates = sortRows(rows, sort.direction, (a, b) => compare(a, b, sort.column));
 </script>
 
 {#if selection}
@@ -79,12 +90,13 @@
   {#if !aggregates.length}<p class="py-1 text-sm text-neutral-400">No recorded entries in this selection.</p>{/if}
 {/if}
 
-<ResizableTable tableId="aggregated">
+<ResizableTable tableId="aggregated" {sort} on:sort={({ detail }) => (sort = detail)}>
   <tbody>
-  {#each aggregates as { type, operation, duration, count }}
+  {#each aggregates as { type, operation, duration, count, averageTime }}
     <tr>
       <td><span class="font-semibold">{type}</span> x{count}{#if operation}<small class="block text-neutral-400">{operation}</small>{/if}</td>
       <td>{microseconds(duration)} {unit}{total > 0 ? ` (${((100 * duration) / total).toFixed(1)}%)` : ''}</td>
+      <td>{microseconds(averageTime)} {unit}</td>
     </tr>
   {/each}
   </tbody>

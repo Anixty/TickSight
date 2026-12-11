@@ -1,7 +1,13 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { createEventDispatcher, onMount, tick } from 'svelte';
+  import ChevronUp from 'lucide-svelte/icons/chevron-up';
+  import ChevronDown from 'lucide-svelte/icons/chevron-down';
+  import type { TableColumn, TableSort } from '$lib/tableSort';
 
   export let tableId: 'individual' | 'aggregated' | 'chunks';
+  export let sort: TableSort;
+
+  const dispatch = createEventDispatcher<{ sort: TableSort }>();
   const definitions = {
     individual: [
       { id: 'name', label: 'Name', min: 140, weight: 4 },
@@ -11,14 +17,15 @@
     ],
     aggregated: [
       { id: 'name', label: 'Name', min: 140, weight: 2 },
-      { id: 'time', label: 'Time spent', min: 120, weight: 1 }
+      { id: 'time', label: 'Time spent', min: 120, weight: 1 },
+      { id: 'averageTime', label: 'Avg. per object', min: 140, weight: 1 }
     ],
     chunks: [
       { id: 'chunk', label: 'Chunk', min: 128, weight: 5 },
       { id: 'time', label: 'Time', min: 120, weight: 3 },
-      { id: 'position', label: 'Position', min: 92, weight: 2 }
+      { id: 'position', label: 'Position', min: 148, weight: 2 }
     ]
-  };
+  } satisfies Record<typeof tableId, { id: TableColumn; label: string; min: number; weight: number }[]>;
   const maximum = 4096;
   let available = 0;
   let saved: Record<string, number> = {};
@@ -30,6 +37,12 @@
   $: widths = layout(columns, saved, available);
   $: tableWidth = widths.reduce((a, b) => a + b, 0);
   onMount(() => { ready = true; });
+
+  function sortBy(column: TableColumn) {
+    let direction: TableSort['direction'] = column === 'time' || column === 'averageTime' ? 'descending' : 'ascending';
+    if (column === sort.column) direction = sort.direction === 'ascending' ? 'descending' : 'ascending';
+    dispatch('sort', { column, direction });
+  }
 
   function loadWidths(key: string): Record<string, number> {
     try {
@@ -97,8 +110,14 @@
     <thead>
       <tr>
         {#each columns as col, i (col.id)}
-          <th scope="col">
-            {col.label}
+          <th scope="col" aria-sort={sort.column === col.id ? sort.direction : undefined}>
+            <button type="button" class="sort-header" on:click={() => sortBy(col.id)}>
+              {col.label}
+              {#if sort.column === col.id}
+                <svelte:component this={sort.direction === 'ascending' ? ChevronUp : ChevronDown}
+                  size={14} class="shrink-0 text-blue-300" aria-hidden="true" />
+              {/if}
+            </button>
             <!-- A focusable ARIA separator represents an adjustable column boundary. -->
             <!-- svelte-ignore a11y-no-noninteractive-tabindex a11y-no-noninteractive-element-interactions -->
             <span class="resize" role="separator" tabindex="0" aria-orientation="vertical"
@@ -120,7 +139,9 @@
 <style>
   .table-scroll { width: 100%; min-width: 0; max-width: 100%; overflow-x: auto; }
   table { table-layout: fixed; border-collapse: collapse; }
-  th { position: relative; text-align: left; padding: .2rem 1rem .2rem .25rem; border-bottom: 1px solid #525252; }
+  th { position: relative; text-align: left; padding: 0; border-bottom: 1px solid #525252; }
+  .sort-header { display: flex; align-items: center; gap: .25rem; width: calc(100% - 16px); padding: .2rem .25rem; text-align: left; }
+  .sort-header:hover, .sort-header:focus-visible { background: #262626; }
   table :global(td) { overflow-wrap: anywhere; vertical-align: top; }
   .resize { position: absolute; inset: 0 0 0 auto; width: 16px; cursor: col-resize; touch-action: none; user-select: none; }
   .resize::after { content: ''; position: absolute; inset: 20% 3px 20% auto; width: 2px; background: #525252; }

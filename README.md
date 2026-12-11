@@ -1,5 +1,7 @@
 # TickSight
 
+[![Build TickSight](https://github.com/Anixty/TickSight/actions/workflows/build.yml/badge.svg)](https://github.com/Anixty/TickSight/actions/workflows/build.yml)
+
 <img src="web/src/assets/logo.svg" width="96" height="96" alt="TickSight logo">
 
 A fork of [tasgon's Observable](https://github.com/tasgon/observable), TickSight

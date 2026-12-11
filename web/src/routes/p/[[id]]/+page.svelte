@@ -3,11 +3,13 @@
   import { page } from '$app/stores';
   import ValueControls from '$lib/ValueControls.svelte';
   import ResizableTable from '$lib/ResizableTable.svelte';
+  import { compareNames, comparePositions, defaultTableSort, sortRows, type TableSort } from '$lib/tableSort';
   import { indexTickSources, tickSource } from '$lib/tickSources';
   import { colocatedBlockEntities, describeLocation, entryValue, handlerInPeriod, hasSampleView, isCapability, instanceTiming, instanceCallTicks, instanceCallsUrl,
     instanceTraceUrl, locationHandlerKey, locationHandlerLabel, mappedHandlerEntries, profileCommand, shortOperation,
     readMapPeriod, readMode, readTick, microseconds, tickOperation } from '$lib/profiling';
   import type { PageData } from './$types';
+  import type { InstanceEntry } from '$lib/types';
   import { chunkTeleport, parseMapRects, inRects, isRectSelected, mapCell, matchesRegistryId } from '$lib/heatmap';
 
   export let data: PageData;
@@ -15,6 +17,7 @@
   const WINDOW_SIZE = 100;
 
   let query = '';
+  let sort = defaultTableSort;
   $: period = data.profile.locations ? readMapPeriod($page.url.searchParams, 'tick') : 'tick';
   $: requestedMode = $page.url.searchParams.get('mode');
   $: hasAverage = !data.profile.locations || data.profile.ticks > 0;
@@ -53,17 +56,35 @@
     return { ...entry, ...description, details: operation ? [operation, ...description.details] : description.details };
   }) }));
   $: search = query.trim().toLowerCase();
-  $: rankedGroups = describedGroups.map(({ dim, entries }) => {
+  $: timedGroups = describedGroups.map(({ dim, entries }) => {
     const values = entries.map((entry) => ({ ...entry, rate: entryValue(entry, mode, tick) }));
     const rate = values.reduce((total, entry) => total + entry.rate, 0);
     const partial = mode === 'tick' && entries.some(entry => !entry.tickHistory);
-    return { dim, rate, partial, entries: values.sort((a, b) => b.rate - a.rate) };
+    return { dim, rate, partial, entries: values };
   });
-  $: dim_map = rankedGroups.map(({ dim, rate, partial, entries }) => ({
+  $: dim_map = timedGroups.map(({ dim, rate, partial, entries }) => ({
     dim, rate, partial, enabled: true, offset: 0,
     entries: search ? entries.filter(entry => entry.type.toLowerCase().includes(search)
       || entry.title.toLowerCase().includes(search) || entry.details.some(value => value.toLowerCase().includes(search))) : entries
   }));
+
+  function orderEntries<T extends InstanceEntry & { title: string }>(
+    entries: T[], sort: TableSort, sourceLabel: (entry: T) => string
+  ) {
+    const { column, direction } = sort;
+    if (column === 'name') return sortRows(entries, direction, (a, b) => compareNames(a.title, b.title));
+    if (column === 'position') return sortRows(entries, direction, (a, b) => comparePositions(a.position, b.position));
+    if (column === 'tickSource') {
+      const labels = new Map(entries.map(entry => [entry, sourceLabel(entry)]));
+      return sortRows(entries, direction, (a, b) => compareNames(labels.get(a)!, labels.get(b)!));
+    }
+    return sortRows(entries, direction, (a, b) => a.rate - b.rate);
+  }
+
+  function changeSort(next: TableSort) {
+    sort = next;
+    dim_map = dim_map.map(group => ({ ...group, offset: 0 }));
+  }
 </script>
 
 {#if mapRects.length}
@@ -87,9 +108,10 @@
     class="min-w-0 flex-1 bg-neutral-900 focus:outline-none"
   />
 </div>
-<ResizableTable tableId="individual">
+<ResizableTable tableId="individual" {sort} on:sort={({ detail }) => changeSort(detail)}>
   {#each dim_map as { dim, rate, partial, enabled, entries, offset }}
-    {@const slice = entries.slice(offset, Math.min(offset + WINDOW_SIZE, entries.length))}
+    {@const ordered = orderEntries(entries, sort, (entry) => tickSource(sourceIndex, dim, entry, period, mode, tick, !!work))}
+    {@const slice = ordered.slice(offset, offset + WINDOW_SIZE)}
     <tbody>
     <tr class="border-b h-min [&>*]:font-bold">
       <td><button type="button" class="text-left" aria-expanded={enabled} on:click={() => (enabled = !enabled)}>
