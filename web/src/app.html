@@ -6,9 +6,37 @@
     <link rel="icon" type="image/png" sizes="16x16" href="%sveltekit.assets%/_app/ticksight-favicon-16.9955ae32.png" />
     <meta name="viewport" content="width=device-width" />
     <title>TickSight</title>
+    <style>
+      #data-progress {
+        position: fixed;
+        z-index: 100;
+        inset: 0 0 auto;
+        height: 2px;
+        overflow: hidden;
+        pointer-events: none;
+        background: rgba(96, 165, 250, .25);
+      }
+      #data-progress::after {
+        content: "";
+        display: block;
+        width: 35%;
+        height: 100%;
+        background: #60a5fa;
+        animation: data-progress-sweep 1s linear infinite;
+      }
+      @keyframes data-progress-sweep {
+        from { transform: translateX(-100%); }
+        to { transform: translateX(286%); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #data-progress::after { width: 100%; animation: none; }
+      }
+    </style>
+    <noscript><style>#data-progress { display: none; }</style></noscript>
     %sveltekit.head%
   </head>
   <body data-sveltekit-preload-data="hover">
+    <div id="data-progress" role="progressbar" aria-label="Loading"></div>
     <div style="display: contents">%sveltekit.body%</div>
   </body>
 </html>

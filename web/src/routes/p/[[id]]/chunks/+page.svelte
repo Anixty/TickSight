@@ -1,5 +1,6 @@
 <script lang="ts">
   import ResizableTable from '$lib/ResizableTable.svelte';
+  import { updateData } from '$lib/dataProgress';
   import { comparePositions, defaultTableSort, sortRows } from '$lib/tableSort';
   import { chunkTeleport } from '$lib/heatmap';
   import { copyTPCommand } from '$lib/utils';
@@ -34,7 +35,7 @@
   {#each chunkMap as { name, chunks, rate, enabled }}
     <tbody>
     <tr class="tbl">
-      <td><button type="button" aria-expanded={enabled} class="text-left font-bold" on:click={() => (enabled = !enabled)}>
+      <td><button type="button" aria-expanded={enabled} class="text-left font-bold" on:click={() => updateData(() => { enabled = !enabled; })}>
         {enabled ? '−' : '+'} {name} &mdash; {chunks.length} chunks</button></td>
       <td>{microseconds(rate)} μs/t average</td>
       <td></td>

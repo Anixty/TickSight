@@ -1,19 +1,29 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
+  import { withDataProgress } from '$lib/dataProgress';
   import { localData, localReportFile, notification } from '$lib/stores';
   import logo from '../assets/logo.svg';
 
-  let files: FileList | null = null;
+  let fileSelection = 0;
 
-  $: if (files && files?.length > 0) {
-    const file = files[0];
-    file.text().then((text) => {
-      $localData = JSON.parse(text);
-      $localReportFile = { bytes: file.size, source: 'file', fileName: file.name };
-      goto('/p');
-    }).catch((e) => {
-      $notification = `Couldn't open ${file.name}: ${e}`;
-    });
+  async function openProfile(event: Event & { currentTarget: HTMLInputElement }) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+    input.value = '';
+    const selection = ++fileSelection;
+
+    try {
+      await withDataProgress(async () => {
+        const text = await file.text();
+        if (selection !== fileSelection) return;
+        $localData = JSON.parse(text);
+        $localReportFile = { bytes: file.size, source: 'file', fileName: file.name };
+        await goto('/p');
+      });
+    } catch (e) {
+      if (selection === fileSelection) $notification = `Couldn't open ${file.name}: ${e}`;
+    }
   }
 </script>
 
@@ -63,7 +73,7 @@
           Have a local profile you want to analyze? Open it here.
         </p>
       </label>
-      <input type="file" id="file-upload" style="display: none;" bind:files accept=".json" />
+      <input type="file" id="file-upload" style="display: none;" accept=".json" on:change={openProfile} />
     </form>
   </div>
 </div>

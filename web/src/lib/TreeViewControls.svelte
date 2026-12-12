@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { updateData } from '$lib/dataProgress';
+
   export let view: 'tree' | 'flame' = 'tree';
 </script>
 
@@ -8,7 +10,7 @@
       type="button"
       aria-pressed={view === option.value}
       class="h-8 rounded-md px-3 text-sm font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-neutral-300 {view === option.value ? 'bg-neutral-600 text-white hover:bg-neutral-500' : 'hover:bg-neutral-700'}"
-      on:click={() => (view = option.value === 'flame' ? 'flame' : 'tree')}
+      on:click={() => updateData(() => { view = option.value === 'flame' ? 'flame' : 'tree'; })}
     >{option.label}</button>
   {/each}
 </div>

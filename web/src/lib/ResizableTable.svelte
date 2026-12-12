@@ -2,6 +2,7 @@
   import { createEventDispatcher, onMount, tick } from 'svelte';
   import ChevronUp from 'lucide-svelte/icons/chevron-up';
   import ChevronDown from 'lucide-svelte/icons/chevron-down';
+  import { updateData } from '$lib/dataProgress';
   import type { TableColumn, TableSort } from '$lib/tableSort';
 
   export let tableId: 'individual' | 'aggregated' | 'chunks';
@@ -111,7 +112,7 @@
       <tr>
         {#each columns as col, i (col.id)}
           <th scope="col" aria-sort={sort.column === col.id ? sort.direction : undefined}>
-            <button type="button" class="sort-header" on:click={() => sortBy(col.id)}>
+            <button type="button" class="sort-header" on:click={() => updateData(() => sortBy(col.id))}>
               {col.label}
               {#if sort.column === col.id}
                 <svelte:component this={sort.direction === 'ascending' ? ChevronUp : ChevronDown}

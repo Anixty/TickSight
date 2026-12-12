@@ -13,6 +13,7 @@
     type CoveredChunk, type MapRect, type MapSource } from '$lib/heatmap';
   import { copyTPCommand, copyCommand } from '$lib/utils';
   import { chunkTelemetryIndex, recordedLayers } from '$lib/chunkTelemetry';
+  import { updateData } from '$lib/dataProgress';
   import { defaultLayers, layerOptions, layerStorageKey, readLayers, writeLayers, layerColor,
     mergeStorageKey, readMerge, writeMerge } from '$lib/mapLayers';
   import type { ChunkState, ChunkTicketSource, ChunkTelemetryScope, DispatchAnchor, LocationHandler, LocationsReport } from '$lib/types';
@@ -562,7 +563,11 @@
       }
     } else if (drag?.pointerId === event.pointerId) {
       updateDrag(p);
-      if (drag.select) selection = selectRect(selection, draft ?? mapCell(drag.worldX, drag.worldZ, size), drag.subtract);
+      if (drag.select) {
+        const rect = draft ?? mapCell(drag.worldX, drag.worldZ, size);
+        const subtract = drag.subtract;
+        updateData(() => { selection = selectRect(selection, rect, subtract); });
+      }
       else if (event.pointerType === 'touch' && drag.canTap && !drag.moved && !drag.pendingSelect
         && performance.now() - drag.startedAt <= tapDuration && p.x >= 0 && p.x < width && p.y >= 0 && p.y < height)
         lastTap = { at: performance.now(), x: event.clientX, y: event.clientY };
@@ -582,7 +587,10 @@
   }
   function lostCapture(event: PointerEvent) { if (pointers.has(event.pointerId)) cancelGesture(); }
   function pointerleave() { if (!pointers.size) { pointer = null; hideHover(); } }
-  function clearSelection() { selection = []; draft = null; hideHover(); context = null; }
+  function clearSelection() {
+    draft = null; hideHover(); context = null;
+    return updateData(() => { selection = []; });
+  }
   async function openContext(event: MouseEvent) {
     event.preventDefault();
     if (touchMenuClick && context) return;
@@ -902,13 +910,20 @@
         {#each layerOptions as option}
           <label class="flex items-center gap-2 text-sm" title={layerAvailable[option.key] ? undefined : 'Not recorded in this report'}><input type="checkbox" checked={layers[option.key]} class="accent-neutral-400"
             disabled={!layerAvailable[option.key]}
-            on:change={(event) => layers = { ...layers, [option.key]: event.currentTarget.checked }} />{option.label}{!layerAvailable[option.key] ? ' · not recorded' : ''}</label>
+            on:change={(event) => {
+              const checked = event.currentTarget.checked;
+              updateData(() => { layers = { ...layers, [option.key]: checked }; });
+            }} />{option.label}{!layerAvailable[option.key] ? ' · not recorded' : ''}</label>
         {/each}
         {#if telemetry.available}
           <label class="flex items-center gap-2 text-sm">State tick
             <input aria-label="Layer state tick" class="map-input w-24" type="number" min="1" max={Math.max(1, data.timelineTicks)}
-              value={layerTick} disabled={mode === 'tick'} on:change={(event) => { const value = event.currentTarget.valueAsNumber;
-                if (Number.isFinite(value)) stateTick = Math.max(1, Math.min(data.timelineTicks, Math.trunc(value))); }} />
+              value={layerTick} disabled={mode === 'tick'} on:change={(event) => {
+                const value = event.currentTarget.valueAsNumber;
+                if (Number.isFinite(value)) updateData(() => {
+                  stateTick = Math.max(1, Math.min(data.timelineTicks, Math.trunc(value)));
+                });
+              }} />
           </label>
           {#if stateLayers && !layerStatus.available}<p class="text-xs text-amber-200">{layerStatus.reason}</p>{/if}
           {#if chunkLayers && layerScope && layerScope.kind !== 'all'}<p class="text-xs text-neutral-400">Dashed boundary: recorded {layerScope.kind} scope</p>{/if}
@@ -920,7 +935,10 @@
           {/if}
           {#if effectiveLayers.levels}
             <label class="flex items-center gap-2 text-sm">Level channel <select aria-label="Ticket level channel" class="map-input"
-              value={layers.levelChannel} on:change={(event) => layers = { ...layers, levelChannel: event.currentTarget.value === 'simulation' ? 'simulation' : 'loading' }}>
+              value={layers.levelChannel} on:change={(event) => {
+                const levelChannel = event.currentTarget.value === 'simulation' ? 'simulation' : 'loading';
+                updateData(() => { layers = { ...layers, levelChannel }; });
+              }}>
               <option value="loading">Loading</option><option value="simulation">Simulation</option>
             </select></label>
             <p class="text-xs text-neutral-400">{layers.levelChannel === 'loading' ? 'Loading' : 'Simulation'} effective level · lower is stronger</p>

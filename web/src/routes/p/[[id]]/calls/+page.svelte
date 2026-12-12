@@ -4,6 +4,7 @@
   import ValueControls from '$lib/ValueControls.svelte';
   import TreeViewControls from '$lib/TreeViewControls.svelte';
   import FlameGraph from '$lib/FlameGraph.svelte';
+  import { updateData } from '$lib/dataProgress';
   import { callFlameTree, elapsedLabel } from '$lib/flamegraph';
   import { instanceCallTicks, readTick } from '$lib/profiling';
   import type { CallMethod, CallTrace, MethodCall } from '$lib/types';
@@ -139,8 +140,11 @@
   }
 
   function selectSort(event: Event) {
-    sort = (event.currentTarget as HTMLSelectElement).value as CallSort;
-    if (sort !== 'name') heatMetric = sort;
+    const selected = (event.currentTarget as HTMLSelectElement).value as CallSort;
+    return updateData(() => {
+      sort = selected;
+      if (selected !== 'name') heatMetric = selected;
+    });
   }
 </script>
 
@@ -195,7 +199,7 @@
           role="switch"
           aria-checked={colorRows}
           class="inline-flex items-center gap-2 rounded-md border border-neutral-700 bg-neutral-900 px-2.5 py-1.5 text-sm hover:border-neutral-500"
-          on:click={() => (colorRows = !colorRows)}
+          on:click={() => updateData(() => { colorRows = !colorRows; })}
         >
           <span
             aria-hidden="true"

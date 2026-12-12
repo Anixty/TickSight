@@ -3,6 +3,7 @@
   import { page } from '$app/stores';
   import ValueControls from '$lib/ValueControls.svelte';
   import ResizableTable from '$lib/ResizableTable.svelte';
+  import { updateData } from '$lib/dataProgress';
   import { compareNames, comparePositions, defaultTableSort, sortRows, type TableSort } from '$lib/tableSort';
   import { indexTickSources, tickSource } from '$lib/tickSources';
   import { colocatedBlockEntities, describeLocation, entryValue, handlerInPeriod, hasSampleView, isCapability, instanceTiming, instanceCallTicks, instanceCallsUrl,
@@ -100,10 +101,14 @@
 <div class="w-full flex flex-wrap gap-3 py-2">
   <ValueControls
     {mode} {tick} {hasAverage} {hasPeaks} hasTicks={hasHistory && data.timelineTicks > 0} lastTick={data.timelineTicks} tickStarts={data.profile.tickStarts}
-    on:change={(event) => { mode = event.detail.mode; tick = event.detail.tick; }}
+    on:change={({ detail }) => updateData(() => { mode = detail.mode; tick = detail.tick; })}
   />
   <input
-    bind:value={query}
+    on:input={(event) => {
+      const input = event.currentTarget;
+      const value = input.value;
+      updateData(() => { if (input.value === value) query = value; });
+    }}
     placeholder="Search entries..."
     class="min-w-0 flex-1 bg-neutral-900 focus:outline-none"
   />
@@ -114,7 +119,7 @@
     {@const slice = ordered.slice(offset, offset + WINDOW_SIZE)}
     <tbody>
     <tr class="border-b h-min [&>*]:font-bold">
-      <td><button type="button" class="text-left" aria-expanded={enabled} on:click={() => (enabled = !enabled)}>
+      <td><button type="button" class="text-left" aria-expanded={enabled} on:click={() => updateData(() => { enabled = !enabled; })}>
         <span>{enabled ? '-' : '+'} {dim}</span>
         <span>&mdash; {entries.length} entries</span>
       </button></td>
@@ -127,7 +132,7 @@
     </tbody>
     <tbody hidden={!enabled}>
       {#if offset > 0}
-        <tr><td colspan="4"><button type="button" aria-label="Previous entries" class="pl-4 text-blue-400" on:click={() => (offset -= WINDOW_SIZE)}>&minus;</button></td></tr>
+        <tr><td colspan="4"><button type="button" aria-label="Previous entries" class="pl-4 text-blue-400" on:click={() => updateData(() => { offset -= WINDOW_SIZE; })}>&minus;</button></td></tr>
       {/if}
       {#each slice as entry}
         {@const { x, y, z } = entry.position}
@@ -179,7 +184,7 @@
         </tr>
       {/each}
       {#if offset + WINDOW_SIZE < entries.length}
-        <tr><td colspan="4"><button type="button" aria-label="Next entries" class="pl-4 text-blue-400" on:click={() => (offset += WINDOW_SIZE)}>&plus;</button></td></tr>
+        <tr><td colspan="4"><button type="button" aria-label="Next entries" class="pl-4 text-blue-400" on:click={() => updateData(() => { offset += WINDOW_SIZE; })}>&plus;</button></td></tr>
       {/if}
     </tbody>
   {/each}
