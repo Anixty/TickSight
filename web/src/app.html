@@ -7,6 +7,49 @@
     <meta name="viewport" content="width=device-width" />
     <title>TickSight</title>
     <style>
+      body.profile-loading { margin: 0; background: #171717; }
+      #profile-loading-header:not([hidden]) {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-end;
+        gap: .25rem;
+        padding: .25rem .5rem 0;
+        background: #262626;
+        color: #d4d4d4;
+        font: 1rem/1.5 system-ui, sans-serif;
+      }
+      #profile-loading-header img {
+        width: 30px;
+        height: 30px;
+        margin: 3px;
+      }
+      #profile-loading-header button {
+        border: 0;
+        border-radius: .375rem .375rem 0 0;
+        padding: .5rem;
+        background: #404040;
+        color: inherit;
+        font: inherit;
+        opacity: .6;
+      }
+      .profile-loading-download {
+        display: flex;
+        align-items: center;
+        align-self: center;
+        gap: .5rem;
+        margin-left: auto;
+        padding: .25rem 0;
+        font-size: .75rem;
+        white-space: nowrap;
+      }
+      #profile-loading-header .profile-loading-download button {
+        display: flex;
+        padding: .375rem;
+        border-radius: .375rem;
+      }
+      @media (max-width: 639px) {
+        #profile-loading-header:not([hidden]) { font-size: .875rem; }
+      }
       #data-progress {
         position: fixed;
         z-index: 100;
@@ -16,27 +59,87 @@
         pointer-events: none;
         background: rgba(96, 165, 250, .25);
       }
+      #data-progress[data-mode="startup"] {
+        opacity: 0;
+        animation: data-progress-show 1ms step-end 200ms forwards;
+      }
+      #data-progress[data-delay] {
+        opacity: 0;
+        animation: data-progress-show 1ms step-end var(--data-reveal-delay) forwards;
+      }
+      #data-progress::before,
       #data-progress::after {
         content: "";
-        display: block;
-        width: 35%;
-        height: 100%;
+        position: absolute;
+        inset: 0 auto 0 0;
         background: #60a5fa;
+      }
+      #data-progress::before {
+        display: none;
+        width: 100%;
+        transform: scaleX(var(--data-fraction, 0));
+        transform-origin: left center;
+        transition: transform 110ms ease-out;
+      }
+      #data-progress[data-mode="determinate"]::before,
+      #data-progress[data-mode="edge"]::before { display: block; }
+      #data-progress[data-mode="determinate"]::after { display: none; }
+      #data-progress::after {
+        width: 35%;
         animation: data-progress-sweep 1s linear infinite;
       }
+      /* Switch even when parsing a large report holds up the JavaScript timer. */
+      #data-progress[data-mode="edge"]::before {
+        animation: data-progress-hide 1ms step-end var(--data-stall-delay) forwards;
+      }
+      #data-progress[data-mode="edge"]::after {
+        opacity: 0;
+        animation: data-progress-sweep 1s linear infinite, data-progress-show 1ms step-end var(--data-stall-delay) forwards;
+      }
+      @keyframes data-progress-show { from { opacity: 0; } to { opacity: 1; } }
+      @keyframes data-progress-hide { from { opacity: 1; } to { opacity: 0; } }
       @keyframes data-progress-sweep {
         from { transform: translateX(-100%); }
         to { transform: translateX(286%); }
       }
       @media (prefers-reduced-motion: reduce) {
         #data-progress::after { width: 100%; animation: none; }
+        #data-progress::before { transition: none; }
+        #data-progress[data-mode="edge"]::after {
+          animation: data-progress-show 1ms step-end var(--data-stall-delay) forwards;
+        }
       }
     </style>
     <noscript><style>#data-progress { display: none; }</style></noscript>
     %sveltekit.head%
   </head>
   <body data-sveltekit-preload-data="hover">
-    <div id="data-progress" role="progressbar" aria-label="Loading"></div>
+    <div id="data-progress" data-mode="startup" role="progressbar" aria-label="Loading" aria-hidden="true"></div>
+    <nav id="profile-loading-header" aria-label="Profile navigation" aria-busy="true" hidden>
+      <img src="%sveltekit.assets%/favicon.png" alt="" />
+      <button type="button" disabled>Individual</button>
+      <button type="button" disabled>Heatmap</button>
+      <button type="button" disabled>Chunks</button>
+      <button type="button" disabled>Aggregate</button>
+      <button type="button" disabled>Info</button>
+      <button type="button" disabled>Settings</button>
+      <div class="profile-loading-download">
+        <span>Web %sveltekit.env.PUBLIC_TICKSIGHT_WEB_VERSION%</span>
+        <button type="button" aria-label="Download profile JSON" disabled>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <path d="m7 10 5 5 5-5M12 15V3" />
+          </svg>
+        </button>
+      </div>
+    </nav>
+    <script>
+      if (/^\/p(?:\/|$)/.test(location.pathname)) {
+        document.body.classList.add('profile-loading');
+        document.getElementById('profile-loading-header').hidden = false;
+      }
+    </script>
     <div style="display: contents">%sveltekit.body%</div>
   </body>
 </html>

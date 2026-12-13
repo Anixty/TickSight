@@ -2,6 +2,12 @@
 @tailwind components;
 @tailwind utilities;
 
+@layer components {
+  .icon-button {
+    @apply inline-flex items-center justify-center rounded-md bg-neutral-700 p-1.5 transition-colors hover:bg-neutral-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-neutral-300;
+  }
+}
+
 html {
   @apply text-white bg-neutral-900;
 }

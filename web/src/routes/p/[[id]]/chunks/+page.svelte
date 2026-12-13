@@ -34,33 +34,36 @@
 <ResizableTable tableId="chunks" {sort} on:sort={({ detail }) => (sort = detail)}>
   {#each chunkMap as { name, chunks, rate, enabled }}
     <tbody>
-    <tr class="tbl">
-      <td><button type="button" aria-expanded={enabled} class="text-left font-bold" on:click={() => updateData(() => { enabled = !enabled; })}>
-        {enabled ? '−' : '+'} {name} &mdash; {chunks.length} chunks</button></td>
-      <td>{microseconds(rate)} μs/t average</td>
-      <td></td>
-    </tr>
-    {#if enabled}
-      {#each sortRows(chunks, sort.direction, (a, b) => sort.column === 'time'
-        ? a.rate - b.rate : comparePositions(a.chunk, b.chunk)) as entry}
-        {@const { x, z } = entry.chunk}
-        {@const destination = chunkTeleport(x, z)}
-        <tr style="font-size: 1em; border-bottom: 1px solid #404040;">
-          <td style="padding-left: 2em;">({x}, {z})</td>
-          <td>{microseconds(entry.rate)} μs/t</td>
-          <td>
-            <span>({destination.x}, {destination.y}, {destination.z})</span>
-            <button
-              style="cursor: pointer; color: lightblue; display: inline-block;"
-              title="Copy teleport to chunk center at your current Y"
-              on:click={() => copyTPCommand(name, destination)}
-            >
-              Visit
+      <tr class="table-section">
+        <td colspan="4">
+          <div class="table-section-content">
+            <button type="button" aria-expanded={enabled} on:click={() => updateData(() => { enabled = !enabled; })}>
+              {enabled ? '-' : '+'} {name} &mdash; {chunks.length} chunks
             </button>
-          </td>
-        </tr>
-      {/each}
-    {/if}
+            <span>{microseconds(rate)} μs/t average</span>
+          </div>
+        </td>
+      </tr>
+    </tbody>
+    <tbody class="table-group-entries">
+      {#if enabled}
+        {#each sortRows(chunks, sort.direction, (a, b) => sort.column === 'time'
+          ? a.rate - b.rate : comparePositions(a.chunk, b.chunk)) as entry}
+          {@const { x, z } = entry.chunk}
+          {@const destination = chunkTeleport(x, z)}
+          <tr>
+            <td>({x}, {z})</td>
+            <td>{microseconds(entry.rate)} μs/t</td>
+            <td>({destination.x}, {destination.y}, {destination.z})</td>
+            <td>
+              <div class="table-actions">
+                <button type="button" title="Copy teleport to chunk center at your current Y"
+                  on:click={() => copyTPCommand(name, destination)}>Visit</button>
+              </div>
+            </td>
+          </tr>
+        {/each}
+      {/if}
     </tbody>
   {/each}
 </ResizableTable>

@@ -1,6 +1,10 @@
 import { defaultMerge, minimumMerge, maximumMerge } from './heatmap';
 export const layerStorageKey = 'ticksight.heatmap.layers.v1';
 export const mergeStorageKey = 'ticksight.heatmap.merge.v1';
+export const tooltipWidthStorageKey = 'ticksight.heatmap.tooltip-width.v1';
+export const legacyHeatmapScaleKey = 'ticksight.heatmap.global-scale.v1';
+export const defaultTooltipWidth = 320;
+export const minimumTooltipWidth = 180;
 
 export const defaultLayers = {
   runtime: false,
@@ -50,6 +54,31 @@ export function readMerge() {
 }
 export function writeMerge(value: number) {
   try { window.localStorage.setItem(mergeStorageKey, JSON.stringify(validMerge(value))); } catch { /* In-memory controls still work. */ }
+}
+
+function validTooltipWidth(value: unknown) {
+  return typeof value === 'number' && Number.isSafeInteger(Math.round(value))
+    ? Math.max(minimumTooltipWidth, Math.round(value)) : defaultTooltipWidth;
+}
+
+export function readTooltipWidth() {
+  try { return validTooltipWidth(JSON.parse(window.localStorage.getItem(tooltipWidthStorageKey) ?? 'null')); }
+  catch { return defaultTooltipWidth; }
+}
+
+export function writeTooltipWidth(value: number) {
+  const width = validTooltipWidth(value);
+  try { window.localStorage.setItem(tooltipWidthStorageKey, JSON.stringify(width)); } catch { /* Storage can be disabled. */ }
+  return width;
+}
+
+export function readLegacyHeatmapScale() {
+  try { return window.localStorage.getItem(legacyHeatmapScaleKey) === 'true'; }
+  catch { return false; }
+}
+
+export function writeLegacyHeatmapScale(value: boolean) {
+  try { window.localStorage.setItem(legacyHeatmapScaleKey, String(value)); } catch { /* Storage can be disabled. */ }
 }
 
 export function layerColor(value: string) {

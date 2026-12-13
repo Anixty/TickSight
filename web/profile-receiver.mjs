@@ -14,7 +14,7 @@ const MAX_PROFILES = 32;
 const PROFILE_ID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const PROFILE_FILE = new RegExp(`^${PROFILE_ID}\\.json$`);
 const PROFILE_PATH = new RegExp(`^/v1/get/(${PROFILE_ID})$`);
-const VIEWER_PATH = new RegExp(`^/p(?:/${PROFILE_ID})?(?:/(?:heatmap|chunks|aggregated|traces|calls|info))?/?$`);
+const VIEWER_PATH = new RegExp(`^/p(?:/${PROFILE_ID})?(?:/(?:heatmap|chunks|aggregated|traces|calls|info|settings))?/?$`);
 const CONTENT_TYPES = {
     '.html': 'text/html; charset=utf-8',
     '.js': 'text/javascript; charset=utf-8',
@@ -115,7 +115,11 @@ export async function startProfileReceiver({
                     const info = await file.stat();
                     if (!info.isFile()) return reply(response, 500, 'Could not process the profile.');
                     if (response.destroyed) return;
-                    response.writeHead(200, responseHeaders('application/json; charset=utf-8'));
+                    response.writeHead(200, {
+                        ...responseHeaders('application/json; charset=utf-8'),
+                        'Content-Length': info.size,
+                        'X-TickSight-Profile-Bytes': info.size
+                    });
                     await pipeline(file.createReadStream(), response);
                 } finally {
                     await file.close();

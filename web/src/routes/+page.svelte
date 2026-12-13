@@ -1,6 +1,7 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
-  import { withDataProgress } from '$lib/dataProgress';
+  import { beforeNextPaint, withDataProgress } from '$lib/dataProgress';
+  import { readProfileFile } from '$lib/profileTransfer';
   import { localData, localReportFile, notification } from '$lib/stores';
   import logo from '../assets/logo.svg';
 
@@ -14,8 +15,9 @@
     const selection = ++fileSelection;
 
     try {
-      await withDataProgress(async () => {
-        const text = await file.text();
+      await withDataProgress(async report => {
+        const text = await readProfileFile(file, report);
+        await beforeNextPaint();
         if (selection !== fileSelection) return;
         $localData = JSON.parse(text);
         $localReportFile = { bytes: file.size, source: 'file', fileName: file.name };

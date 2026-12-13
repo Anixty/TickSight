@@ -2,7 +2,10 @@ import { localData, localReportFile } from '$lib/stores';
 import { get } from 'svelte/store';
 import type { DataWithDiagnostics, InstanceEntry, Profile, ReportFileDetails } from '../../../lib/types';
 import { combineMapPeriods, normalizeLocationHistories } from '../../../lib/profiling';
+import { beforeNextPaint, withDataProgress } from '$lib/dataProgress';
+import { readProfileResponse } from '$lib/profileTransfer';
 import { error } from '@sveltejs/kit';
+import type { LayoutLoad } from './$types';
 
 export const ssr = false;
 
@@ -35,9 +38,10 @@ const getEntries = (blocks: Profile['blocks'], entities: Profile['entities'], gl
   return result.sort((a, b) => b.rate - a.rate);
 };
 
-export async function load({ params, fetch }) {
+export const load = ({ params, fetch }: Parameters<LayoutLoad>[0]) => withDataProgress(async report => {
   let data: DataWithDiagnostics;
   let reportFile: ReportFileDetails | null;
+  let originalProfile: Blob | undefined;
   if (!params.id) {
     const local = get(localData);
     if (!local) error(404, 'No data');
@@ -46,12 +50,15 @@ export async function load({ params, fetch }) {
   } else {
     const res = await fetch(`/v1/get/${params.id}`);
     if (!res.ok) error(res.status, res.status === 404 ? 'Profile not found' : 'Could not load the profile');
-    const bytes = await res.arrayBuffer();
-    data = JSON.parse(new TextDecoder().decode(bytes));
+    const blob = await readProfileResponse(res, report);
+    originalProfile = blob;
+    const text = await blob.text();
+    await beforeNextPaint();
+    data = JSON.parse(text);
     const encoding = res.headers.get('content-encoding');
     const transferBytes = Number(res.headers.get('content-length'));
     reportFile = {
-      bytes: bytes.byteLength,
+      bytes: blob.size,
       source: 'http',
       ...(encoding && encoding !== 'identity' && Number.isSafeInteger(transferBytes) && transferBytes > 0
         ? { transferBytes, encoding } : {})
@@ -72,9 +79,10 @@ export async function load({ params, fetch }) {
     profile,
     diagnostics,
     reportFile,
+    originalProfile,
     entries,
     betweenEntries,
     getAllEntries: () => allEntries ??= combineMapPeriods(entries, betweenEntries),
     timelineTicks: profile.locations?.betweenTicks.length ? Math.max(profile.timelineTicks, 1) : profile.timelineTicks
   };
-}
+});

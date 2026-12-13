@@ -1,16 +1,33 @@
 <script lang="ts">
   import { page } from '$app/stores';
+  import { PUBLIC_TICKSIGHT_WEB_VERSION as webVersion } from '$env/static/public';
+  import { onDestroy } from 'svelte';
   import type { LayoutData } from './$types';
   import Clock from 'lucide-svelte/icons/clock';
   import Download from 'lucide-svelte/icons/download';
   import Hourglass from 'lucide-svelte/icons/hourglass';
   import User from 'lucide-svelte/icons/user';
   import logo from '../../../assets/logo.svg';
-  import { withDataProgress } from '$lib/dataProgress';
   import { hasSampleView } from '$lib/profiling';
-  import { notification } from '$lib/stores';
 
   export let data: LayoutData;
+
+  let downloadBlob: Blob | undefined;
+  let downloadUrl: string | undefined;
+  function releaseDownloadUrl() {
+    if (downloadUrl) {
+      const url = downloadUrl;
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  }
+  function setDownloadBlob(blob: Blob | undefined) {
+    if (blob === downloadBlob) return;
+    releaseDownloadUrl();
+    downloadBlob = blob;
+    downloadUrl = blob ? URL.createObjectURL(blob) : undefined;
+  }
+  $: setDownloadBlob(data.originalProfile);
+  onDestroy(releaseDownloadUrl);
 
   $: basePath = $page.params.id ? `/p/${$page.params.id}` : '/p';
   $: heatmapPage = $page.url.pathname.endsWith('/heatmap');
@@ -21,7 +38,8 @@
     { name: 'Aggregate', path: `${basePath}/aggregated` },
     { name: 'Traces', path: `${basePath}/traces`, hidden: !hasSampleView(data.profile, data.diagnostics) },
     { name: 'Calls', path: `${basePath}/calls`, hidden: !data.profile.callTrace },
-    { name: 'Info', path: `${basePath}/info` }
+    { name: 'Info', path: `${basePath}/info` },
+    { name: 'Settings', path: `${basePath}/settings` }
   ];
 
   $: info = data.diagnostics;
@@ -30,30 +48,6 @@
   $: ownerTitle = ownerUuid ? `${ownerName} (${ownerUuid})` : ownerName;
   $: duration = info?.duration ? Math.floor(info.duration / 1000.0).toString() : null;
 
-  async function downloadProfile(event: MouseEvent & { currentTarget: HTMLAnchorElement }) {
-    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-    event.preventDefault();
-    const { href, download } = event.currentTarget;
-    try {
-      await withDataProgress(async () => {
-        const response = await fetch(href);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const objectUrl = URL.createObjectURL(await response.blob());
-        const link = document.createElement('a');
-        link.href = objectUrl;
-        link.download = download;
-        document.body.appendChild(link);
-        try {
-          link.click();
-        } finally {
-          link.remove();
-          setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-        }
-      });
-    } catch (e) {
-      $notification = `Couldn't download the profile: ${e}`;
-    }
-  }
 </script>
 
 <div class="min-h-screen min-w-0 w-full" class:heatmap-shell={heatmapPage}>
@@ -94,18 +88,20 @@
       {#if duration}
         <span class="inline-flex items-center gap-1"><Hourglass size={16} aria-hidden="true" />{duration}s</span>
       {/if}
-      {#if $page.params.id}
-        <a
-          href="/v1/get/{$page.params.id}"
-          download="{$page.params.id}.json"
-          aria-label="Download profile JSON"
-          title="Download profile JSON"
-          on:click={downloadProfile}
-          class="ml-auto rounded-md bg-neutral-700 p-1.5 transition-colors hover:bg-neutral-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-neutral-300"
-        >
-          <Download size={18} aria-hidden="true" />
-        </a>
-      {/if}
+      <div class="ml-auto flex shrink-0 items-center gap-2">
+        <span class="whitespace-nowrap text-xs text-neutral-300">Web {webVersion}</span>
+        {#if $page.params.id && downloadUrl}
+          <a
+            href={downloadUrl}
+            download="{$page.params.id}.json"
+            aria-label="Download profile JSON"
+            title="Download profile JSON"
+            class="icon-button"
+          >
+            <Download size={18} aria-hidden="true" />
+          </a>
+        {/if}
+      </div>
     </div>
   </nav>
 

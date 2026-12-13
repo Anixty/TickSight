@@ -1,22 +1,17 @@
 <script lang="ts">
   import '../app.css';
   import { navigating } from '$app/stores';
-  import { dataPending } from '$lib/dataProgress';
+  import { updateNavigationProgress } from '$lib/dataProgress';
   import { notification } from '$lib/stores';
   import { onMount } from 'svelte';
 
-  let indicator: HTMLElement | null = null;
-  let hideProgress: ReturnType<typeof setTimeout>;
+  let mounted = false;
   onMount(() => {
-    indicator = document.getElementById('data-progress');
-    return () => clearTimeout(hideProgress);
+    document.getElementById('profile-loading-header')?.remove();
+    document.body.classList.remove('profile-loading');
+    mounted = true;
   });
-
-  $: if (indicator) {
-    clearTimeout(hideProgress);
-    if ($navigating || $dataPending) indicator.hidden = false;
-    else hideProgress = setTimeout(() => { if (indicator) indicator.hidden = true; }, 150);
-  }
+  $: if (mounted) updateNavigationProgress(!!$navigating);
 
   $: if ($notification) {
     setTimeout(() => ($notification = ''), 2000);

@@ -296,6 +296,28 @@ export interface MapSummary extends MapMetric {
 }
 export interface MapBucket { rect: MapRect; entries: InstanceEntry[]; metric: MapMetric; coverage: number; order: number }
 
+export function mapColorScale(cells: Iterable<MapBucket>, parentSize?: number) {
+  const parentKey = parentSize === undefined ? undefined : (cell: MapBucket) =>
+    cellKey(cellOrigin(cell.rect.minX, parentSize), cellOrigin(cell.rect.minZ, parentSize));
+  const localPeaks = new Map<string, number>();
+  let maximum = 0;
+  for (const cell of cells) {
+    const value = cell.metric.value;
+    maximum = Math.max(maximum, value);
+    if (parentKey) {
+      const key = parentKey(cell);
+      localPeaks.set(key, Math.max(localPeaks.get(key) ?? 0, value));
+    }
+  }
+  return {
+    maximum,
+    fraction(cell: MapBucket) {
+      const peak = parentKey ? localPeaks.get(parentKey(cell)) ?? 0 : maximum;
+      return peak > 0 ? cell.metric.value / peak : 0;
+    }
+  };
+}
+
 /** On a dense map, look up only cells near the canvas and preserve painter order. */
 export function viewportBuckets(cells: Map<string, MapBucket>, size: number, view: MapRect): Iterable<MapBucket> {
   const x0 = Math.floor(view.minX / size) - 1, z0 = Math.floor(view.minZ / size) - 1;

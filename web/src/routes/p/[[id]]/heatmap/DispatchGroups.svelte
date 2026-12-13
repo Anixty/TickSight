@@ -9,7 +9,6 @@
   export let showAnchor: (anchor: DispatchAnchor) => void;
   export let clearAnchor: () => void;
 
-  let open = false;
   let selectedId: number | undefined;
   let expandedId: number | null = null;
   let subscriberRow: DispatchGroup | null = null;
@@ -24,7 +23,7 @@
     return [...parents.values()];
   }
 
-  $: parents = open ? groupByParent(rows) : [];
+  $: parents = groupByParent(rows);
   $: operations = parents.find(parent => parent[0].id === selectedId) ?? parents[0] ?? [];
   $: manager = managers.find(candidate => candidate.id === operations[0]?.id);
   $: if (subscriberRow && !operations.includes(subscriberRow)) subscriberRow = null;
@@ -41,9 +40,6 @@
   $: idsByType = serviceIds(operations);
 </script>
 
-<details class="text-xs text-neutral-300" bind:open>
-  <summary>Service invocations · entire recording</summary>
-  {#if open}
     {#if overflow}<p>Group limit reached. Some invocations are omitted from this list.</p>{/if}
     {#if operations.length}
       <label class="my-1 flex items-center gap-2">Manager
@@ -95,5 +91,3 @@
         {/if}
       </div>
     {/if}
-  {/if}
-</details>

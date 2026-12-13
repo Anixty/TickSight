@@ -98,49 +98,52 @@
   </div>
 {/if}
 
-<div class="w-full flex flex-wrap gap-3 py-2">
-  <ValueControls
-    {mode} {tick} {hasAverage} {hasPeaks} hasTicks={hasHistory && data.timelineTicks > 0} lastTick={data.timelineTicks} tickStarts={data.profile.tickStarts}
-    on:change={({ detail }) => updateData(() => { mode = detail.mode; tick = detail.tick; })}
-  />
-  <input
-    on:input={(event) => {
-      const input = event.currentTarget;
-      const value = input.value;
-      updateData(() => { if (input.value === value) query = value; });
-    }}
-    placeholder="Search entries..."
-    class="min-w-0 flex-1 bg-neutral-900 focus:outline-none"
-  />
-</div>
 <ResizableTable tableId="individual" {sort} on:sort={({ detail }) => changeSort(detail)}>
+  <div slot="toolbar" class="flex flex-wrap gap-3">
+    <ValueControls
+      {mode} {tick} {hasAverage} {hasPeaks} hasTicks={hasHistory && data.timelineTicks > 0} lastTick={data.timelineTicks} tickStarts={data.profile.tickStarts}
+      on:change={({ detail }) => updateData(() => { mode = detail.mode; tick = detail.tick; })}
+    />
+    <input
+      on:input={(event) => {
+        const input = event.currentTarget;
+        const value = input.value;
+        updateData(() => { if (input.value === value) query = value; });
+      }}
+      placeholder="Search entries..."
+      class="min-w-0 flex-1 bg-neutral-900 focus:outline-none"
+    />
+  </div>
   {#each dim_map as { dim, rate, partial, enabled, entries, offset }}
     {@const ordered = orderEntries(entries, sort, (entry) => tickSource(sourceIndex, dim, entry, period, mode, tick, !!work))}
     {@const slice = ordered.slice(offset, offset + WINDOW_SIZE)}
     <tbody>
-    <tr class="border-b h-min [&>*]:font-bold">
-      <td><button type="button" class="text-left" aria-expanded={enabled} on:click={() => updateData(() => { enabled = !enabled; })}>
-        <span>{enabled ? '-' : '+'} {dim}</span>
-        <span>&mdash; {entries.length} entries</span>
-      </button></td>
-      <td colspan="3">
-        {#if mode === 'peak'}Peak μs/t
-        {:else if mode === 'tick'}{microseconds(rate)} μs · tick {tick}{partial ? ' · partial history' : ''}
-        {:else}{microseconds(rate)} μs/t average{/if}
+    <tr class="table-section">
+      <td colspan="5">
+        <div class="table-section-content">
+          <button type="button" aria-expanded={enabled} on:click={() => updateData(() => { enabled = !enabled; })}>
+            {enabled ? '-' : '+'} {dim} &mdash; {entries.length} entries
+          </button>
+          <span>
+            {#if mode === 'peak'}Peak μs/t
+            {:else if mode === 'tick'}{microseconds(rate)} μs · tick {tick}{partial ? ' · partial history' : ''}
+            {:else}{microseconds(rate)} μs/t average{/if}
+          </span>
+        </div>
       </td>
     </tr>
     </tbody>
-    <tbody hidden={!enabled}>
+    <tbody class="table-group-entries" hidden={!enabled}>
       {#if offset > 0}
-        <tr><td colspan="4"><button type="button" aria-label="Previous entries" class="pl-4 text-blue-400" on:click={() => updateData(() => { offset -= WINDOW_SIZE; })}>&minus;</button></td></tr>
+        <tr><td colspan="5"><div class="table-actions"><button type="button" aria-label="Previous entries" on:click={() => updateData(() => { offset -= WINDOW_SIZE; })}>&minus;</button></div></td></tr>
       {/if}
       {#each slice as entry}
         {@const { x, y, z } = entry.position}
         {@const isChunk = entry.locationKind === 'chunk'}
         {@const chunkX = Math.floor(x / 16)}
         {@const chunkZ = Math.floor(z / 16)}
-        <tr class="border-b border-b-neutral-600">
-          <td class="pl-4">
+        <tr>
+          <td>
             <span>{entry.title}</span>
             {#if entry.details.length}<small class="block text-neutral-400" title={entry.details.join(' · ')}>{entry.details.join(' · ')}</small>{/if}
           </td>
@@ -153,38 +156,34 @@
             {/if}
           </td>
           <td>{tickSource(sourceIndex, dim, entry, period, mode, tick, !!work)}</td>
+          <td>{isChunk ? `Chunk ${chunkX}, ${chunkZ}` : `(${x}, ${y}, ${z})`}</td>
           <td>
-            <div class="inline-block">
-              {isChunk ? `Chunk ${chunkX}, ${chunkZ}` : `(${x}, ${y}, ${z})`}
+            <div class="table-actions">
+              <button
+                type="button"
+                title={isChunk ? 'Copy teleport to chunk center at your current Y' : undefined}
+                on:click={() => copyTPCommand(dim, isChunk ? chunkTeleport(chunkX, chunkZ)
+                  : data.profile.locations ? entry.position : entry.entityId ?? entry.position)}
+              >
+                Visit
+              </button>
+              {#if data.profile.locations ? hasSampleView(data.profile, data.diagnostics) : !data.profile.callTrace || instanceCallTicks(data.profile.callTrace, entry)}
+                <a
+                  href={data.profile.callTrace
+                    ? instanceCallsUrl(basePath, entry, mode, tick)
+                    : instanceTraceUrl(basePath, dim, entry, mode, tick, data.profile.locations ? period : undefined, data.profile.locations ? work : null)}
+                >{data.profile.callTrace ? 'Calls' : 'Stack trace'}</a>
+              {/if}
+              {#if !isChunk}<button
+                type="button"
+                on:click={() => copyCommand(profileCommand(dim, entry, data.profile.locations ? 'locations' : 'calls'))}
+              >Profile</button>{/if}
             </div>
-
-            <button
-              type="button"
-              class="text-blue-400"
-              title={isChunk ? 'Copy teleport to chunk center at your current Y' : undefined}
-              on:click={() => copyTPCommand(dim, isChunk ? chunkTeleport(chunkX, chunkZ)
-                : data.profile.locations ? entry.position : entry.entityId ?? entry.position)}
-            >
-              Visit
-            </button>
-            {#if data.profile.locations ? hasSampleView(data.profile, data.diagnostics) : !data.profile.callTrace || instanceCallTicks(data.profile.callTrace, entry)}
-              <a
-                class="ml-3 text-blue-400"
-                href={data.profile.callTrace
-                  ? instanceCallsUrl(basePath, entry, mode, tick)
-                  : instanceTraceUrl(basePath, dim, entry, mode, tick, data.profile.locations ? period : undefined, data.profile.locations ? work : null)}
-              >{data.profile.callTrace ? 'Calls' : 'Stack trace'}</a>
-            {/if}
-            {#if !isChunk}<button
-              type="button"
-              class="ml-3 text-blue-400"
-              on:click={() => copyCommand(profileCommand(dim, entry, data.profile.locations ? 'locations' : 'calls'))}
-            >Profile</button>{/if}
           </td>
         </tr>
       {/each}
       {#if offset + WINDOW_SIZE < entries.length}
-        <tr><td colspan="4"><button type="button" aria-label="Next entries" class="pl-4 text-blue-400" on:click={() => updateData(() => { offset += WINDOW_SIZE; })}>&plus;</button></td></tr>
+        <tr><td colspan="5"><div class="table-actions"><button type="button" aria-label="Next entries" on:click={() => updateData(() => { offset += WINDOW_SIZE; })}>&plus;</button></div></td></tr>
       {/if}
     </tbody>
   {/each}

@@ -5,9 +5,10 @@
   import type { Snapshot } from '@sveltejs/kit';
   import ValueControls from '$lib/ValueControls.svelte';
   import DispatchGroups from './DispatchGroups.svelte';
+  import DetailsSection from './DetailsSection.svelte';
   import { mapAttributionLabel, describeLocation, dimensionLoad, entryValue, handlerInPeriod, handlerWindowLabel, handlerWindow, locationHandlerKey, locationHandlerLabel, locationPhaseLabel,
     locationOperationLabel, mappedHandlerEntries, readMapPeriod, readMode, readTick, shortOperation, summarizeLocationCoverage, tickOperation } from '$lib/profiling';
-  import { cellKey, cellSize, loadColor, mapCell, mapSelectionRect, isRectSelected, mapIndividualUrl, mapNames, mapSizes,
+  import { cellKey, cellSize, loadColor, mapColorScale, mapCell, mapSelectionRect, isRectSelected, mapIndividualUrl, mapNames, mapSizes,
     mapTeleport, chunkTeleport, spatialIndex, mapRowQuery, viewportBuckets, selectRect, selectionEdges, scaleBar, minimumMerge, maximumMerge,
     defaultMerge, mapTrackTarget, mapTrackCommands, mapBlockCommand, chatCommandLimit, commandForClipboard, separateCoveredAreas, matchesRegistryId, mapRegistryIds,
     type CoveredChunk, type MapRect, type MapSource } from '$lib/heatmap';
@@ -15,12 +16,14 @@
   import { chunkTelemetryIndex, recordedLayers } from '$lib/chunkTelemetry';
   import { updateData } from '$lib/dataProgress';
   import { defaultLayers, layerOptions, layerStorageKey, readLayers, writeLayers, layerColor,
-    mergeStorageKey, readMerge, writeMerge } from '$lib/mapLayers';
+    mergeStorageKey, readMerge, writeMerge, defaultTooltipWidth, readTooltipWidth, tooltipWidthStorageKey,
+    legacyHeatmapScaleKey, readLegacyHeatmapScale } from '$lib/mapLayers';
   import type { ChunkState, ChunkTicketSource, ChunkTelemetryScope, DispatchAnchor, LocationHandler, LocationsReport } from '$lib/types';
   import type { LayoutData } from '../$types';
 
   export let data: LayoutData;
   let merge = defaultMerge;
+  let legacyScale = readLegacyHeatmapScale();
   let scale = 32;
   let gotoOpen = false;
   let areaIndex = 0;
@@ -38,7 +41,10 @@
   let layersReady = false;
   let stateTick = Math.max(1, data.profile.chunkTelemetry?.completeThroughTick ?? data.timelineTicks);
   let compact = false;
+  let detailsOpen = false;
   let instancesOpen = false;
+  let receiverPage = 0;
+  const receiverPageSize = 100;
   let optionsOpen = false;
   let registryFocused = false;
   let width = 0, height = 0;
@@ -57,6 +63,11 @@
   type Hover = { key: string; rect: MapRect; x: number; y: number };
   let hover: Hover | null = null;
   let tooltip: Hover | null = null;
+  let tooltipWidth = defaultTooltipWidth;
+  let windowWidth = 0;
+  let windowHeight = 0;
+  let tooltipHeight = 0;
+  $: visibleTooltipWidth = Math.min(tooltipWidth, Math.max(0, windowWidth - 16));
   let pointer: { x: number; y: number } | null = null;
   let hoverTimer: ReturnType<typeof setTimeout>;
   let context: { rects: MapRect[]; track: ReturnType<typeof mapTrackTarget>; x: number; y: number; worldX: number; worldZ: number } | null = null;
@@ -98,11 +109,16 @@
     : [period === 'tick' ? locations.ticks : locations.betweenTicks] : [];
   $: coverageTick = mode === 'tick' ? selectedTick : 0;
   $: coverage = locations ? summarizeLocationCoverage(locationWindows, coverageTick) : null;
-  $: executing = !instancesOpen ? [] : (locations?.logicalOwners ?? [])
+  $: if (!detailsOpen) instancesOpen = false;
+  $: if (!instancesOpen) receiverPage = 0;
+  $: executing = !detailsOpen || !instancesOpen || selectedHandler ? [] : (locations?.logicalOwners ?? [])
     .filter(row => period === 'all' || row.betweenTicks === (period === 'between'))
     .map(row => ({ row, totals: summarizeLocationCoverage([row.ticks], coverageTick) }))
     .filter(({ totals }) => totals.elapsed > 0)
     .sort((a, b) => b.totals.elapsed - a.totals.elapsed);
+  $: receiverPages = Math.ceil(executing.length / receiverPageSize);
+  $: currentReceiverPage = Math.min(receiverPage, Math.max(0, receiverPages - 1));
+  $: visibleReceivers = executing.slice(currentReceiverPage * receiverPageSize, (currentReceiverPage + 1) * receiverPageSize);
   $: gains = locations?.spatialGain?.filter(row => (!coverageTick || row.tick === coverageTick)
     && (period === 'all' || row.betweenTicks === (period === 'between')));
   $: outsideTicker = gains?.reduce((sum, row) => ({
@@ -161,11 +177,12 @@
   $: selectedTick = readTick($page.url.searchParams.get('tick'), data.timelineTicks);
   $: matchingTime = registryId && (mode === 'average' || index.history) ? index.metric(index.selected, mode, selectedTick) : null;
   $: size = cellSize(scale, merge);
+  $: sizeIndex = mapSizes.indexOf(size);
   $: cells = index.buckets(size, mode, selectedTick);
-  $: maximum = [...cells.values()].reduce((max, cell) => Math.max(max, cell.metric.value), 0);
-  $: parentSize = mapSizes[mapSizes.indexOf(size) + 1];
+  $: parentSize = mapSizes[sizeIndex + 1];
   $: parentCells = parentSize === undefined ? null : index.buckets(parentSize, mode, selectedTick);
-  $: parentMaximum = parentCells ? [...parentCells.values()].reduce((max, cell) => Math.max(max, cell.metric.value), 0) : 0;
+  $: cellColors = mapColorScale(cells.values(), legacyScale ? undefined : parentSize);
+  $: parentColors = parentCells ? mapColorScale(parentCells.values(), legacyScale ? undefined : mapSizes[sizeIndex + 2]) : null;
   $: summary = selection.length ? index.summarize(selection, mode, selectedTick) : null;
   $: tooltipRects = selection.length ? selection : tooltip ? [tooltip.rect] : [];
   $: info = tooltip ? summary ?? index.summarize(tooltipRects, mode, selectedTick) : null;
@@ -209,7 +226,7 @@
     fittedRegistryId = registryId; areaIndex = 0; gotoOpen = false;
     if (autoFit && width && height && areas.length) fit(areas[0].bounds);
   }
-  $: if (canvas) requestPaint(width, height, scale, center, size, cells, maximum, parentSize, parentCells, parentMaximum,
+  $: if (canvas) requestPaint(width, height, scale, center, size, cells, cellColors, parentSize, parentCells, parentColors,
     shownSelection, outline, draft, index, mode, ruler, layers, effectiveLayers, zoneChunks, layerPlayers, layerScope);
   $: hideOnChange(dimension, source, period, mode, selectedTick, merge, registryId);
 
@@ -245,6 +262,7 @@
     observedDevice = null;
     cancelGesture(); cancelZoom();
     stateTick = Math.max(1, data.profile.chunkTelemetry?.completeThroughTick ?? data.timelineTicks); layersOpen = false;
+    detailsOpen = false;
     merge = readMerge(); selection = []; autoFit = true; fittedProfile = null;
   }
 
@@ -322,9 +340,12 @@
 
   onMount(() => {
     layers = readLayers(); merge = readMerge(); layersReady = true;
+    tooltipWidth = readTooltipWidth();
     const storage = (event: StorageEvent) => {
       if (event.key === layerStorageKey || event.key === null) layers = readLayers();
       if (event.key === mergeStorageKey || event.key === null) merge = readMerge();
+      if (event.key === tooltipWidthStorageKey || event.key === null) tooltipWidth = readTooltipWidth();
+      if (event.key === legacyHeatmapScaleKey || event.key === null) legacyScale = readLegacyHeatmapScale();
     };
     window.addEventListener('storage', storage);
     const media = window.matchMedia('(max-width: 639px)');
@@ -792,13 +813,13 @@
     ctx.font = '11px ui-monospace, monospace';
     // Empty cells are one background plus grid lines, even at the 2px merge limit.
     ctx.globalAlpha = .12; ctx.fillStyle = '#9ca3af'; ctx.fillRect(0, 0, width, height);
-    if (parentSize !== undefined && parentCells) {
+    if (parentSize !== undefined && parentCells && parentColors) {
       ctx.globalAlpha = .10;
       const parentStep = parentSize * scale;
       for (const cell of viewportBuckets(parentCells, parentSize, visibleWorld)) {
         const px = (cell.rect.minX - left) * scale, py = (cell.rect.minZ - top) * scale;
         if (px + parentStep < 0 || py + parentStep < 0 || px > width || py > height) continue;
-        ctx.fillStyle = loadColor(parentMaximum > 0 ? cell.metric.value / parentMaximum : 0);
+        ctx.fillStyle = loadColor(parentColors.fraction(cell));
         ctx.fillRect(px, py, parentStep, parentStep);
       }
     }
@@ -809,7 +830,7 @@
       const px = (cell.rect.minX - left) * scale, py = (cell.rect.minZ - top) * scale;
       if (px + step < 0 || py + step < 0 || px > width || py > height) continue;
       ctx.globalAlpha = cell.coverage >= 1 ? .9 : .58;
-      ctx.fillStyle = loadColor(maximum > 0 ? cell.metric.value / maximum : 0);
+      ctx.fillStyle = loadColor(cellColors.fraction(cell));
       ctx.fillRect(px + .5, py + .5, Math.max(.5, step - 1), Math.max(.5, step - 1));
       if (step > 65) {
         ctx.globalAlpha = 1; ctx.fillStyle = '#fff';
@@ -868,6 +889,7 @@
 </script>
 
 <svelte:window on:click={windowClick} on:click|capture={consumeTouchMenuClick} on:pointerdown|capture={() => touchMenuClick = false}
+  bind:innerWidth={windowWidth} bind:innerHeight={windowHeight}
   on:resize={positionLayers} on:scroll={positionLayers}
   on:keydown={(event) => { if (event.key === 'Escape') {
     context = null; optionsOpen = false; layersOpen = false; hideHover();
@@ -981,64 +1003,6 @@
       on:change={(event) => setMapQuery({ mode: event.detail.mode, tick: String(event.detail.tick) })} /></div>
     {#if selection.length}<button class="map-button map-clear" on:click={clearSelection}>Clear selection</button>{/if}
   </div>
-  {#if selectedHandler && handlerCoverage}
-    <details class="text-xs text-neutral-300" open={handlerCoverage.mapped === 0}>
-      <summary>Recorded work{registryId ? ' · all IDs' : ''} · {formatTime(handlerCoverage.elapsed)}</summary>
-      <p>Mapped {coveragePart(handlerCoverage.mapped, handlerCoverage.elapsed)}{mappedRoles(handlerCoverage)}</p>
-      <p>Target · XYZ {formatTime(handlerCoverage.exact)} · Chunk {formatTime(handlerCoverage.chunk)} · Dimension only {formatTime(handlerCoverage.world)}
-        · Unknown {formatTime(handlerCoverage.unknown)}{handlerCoverage.outside ? ` · Outside selection ${formatTime(handlerCoverage.outside)}` : ''}</p>
-      {#each knownWorlds as [world, totals]}
-        {#if totals.world}<p>Dimension {world} · {formatTime(totals.world)}</p>{/if}
-        {#if totals.context}<p>Execution context {world} · {formatTime(totals.context)}</p>{/if}
-      {/each}
-      {#if handlerCoverage.partial}<p>Includes partial recording.</p>{/if}
-      {#if selectedHandler.dispatchRoot}<p class="break-all">Dispatched by {selectedHandler.dispatchRoot}</p>{/if}
-      {#if selectedHandler.name && !selectedHandler.resolved}<p>Delegate method unavailable.</p>{/if}
-      {#if selectedHandler.sample.length}
-        <div class="max-h-28 overflow-auto">
-          {#each selectedHandler.sample as frame}<p class="break-all font-mono">{frame}</p>{/each}
-        </div>
-      {/if}
-    </details>
-  {:else if handlerTotals.some(({totals}) => totals.unmapped > 0)}
-    <details class="text-xs text-neutral-300">
-      <summary>Work without a map position{registryId ? ' · all IDs' : ''}</summary>
-      <div class="max-h-40 overflow-auto">
-        {#each handlerTotals.filter(({totals}) => totals.unmapped > 0).sort((a,b) => b.totals.unmapped - a.totals.unmapped) as { handler, totals }}
-          <p><button type="button" class="text-blue-300 text-left" on:click={() => setMapQuery({ work: locationHandlerKey(handler) })}>
-            {locationHandlerLabel(handler)}</button> · {formatTime(totals.unmapped)}</p>
-        {/each}
-      </div>
-    </details>
-  {/if}
-  {#if !selectedHandler && (locations?.logicalOwners?.length || locations?.logicalOwnerOverflow)}
-    <details class="text-xs text-neutral-300" bind:open={instancesOpen}>
-      <summary>Work by receiver instance · all dimensions{registryId ? ' · all IDs' : ''}</summary>
-      {#if locations?.logicalOwnerOverflow}<p>Instance limit reached. Additional work is included in coverage.</p>{/if}
-      <div class="max-h-40 overflow-auto">
-        {#each executing as { row, totals }}
-          <p class="break-all"><strong>#{row.id} {row.type}</strong> · {formatTime(totals.elapsed)}
-            · {row.contextDimension ? `Execution context ${row.contextDimension}` : row.targetDimension ?? (row.hostDimension ? 'Target dimension unknown' : 'Dimension unknown')}
-            {#if row.hostDimension} · Located context in {row.hostDimension}{/if}
-            · {row.betweenTicks ? 'Between ticks' : 'In tick'}</p>
-          <p class="mb-1">Target · XYZ {formatTime(totals.exact)} · Chunk {formatTime(totals.chunk)}
-            · Dimension only {formatTime(totals.world)} · Unknown {formatTime(totals.unknown)}
-            {#if totals.outside} · Outside selection {formatTime(totals.outside)}{/if}
-            {#if totals.caller} · Call source {formatTime(totals.caller)}{/if}
-            {#if totals.host} · Located context {formatTime(totals.host)}{/if}
-            {#if totals.partial} · Partial{/if}</p>
-        {:else}
-          <p>No instance time in this period.</p>
-        {/each}
-      </div>
-    </details>
-  {/if}
-  {#if locations?.dispatchGroups?.length || locations?.dispatchGroupOverflow}
-    {#key data.profile}
-      <DispatchGroups rows={locations.dispatchGroups ?? []} managers={locations.dispatchManagers ?? []}
-        overflow={locations.dispatchGroupOverflow} {formatTime} showAnchor={showObservedDevice} clearAnchor={() => observedDevice = null} />
-    {/key}
-  {/if}
   <div class="flex flex-wrap items-center gap-2 text-sm">
     <button class="map-button" aria-label="Zoom in" on:click={() => zoom(1.7)}>+</button>
     <button class="map-button" aria-label="Zoom out" on:click={() => zoom(1 / 1.7)}>−</button>
@@ -1077,62 +1041,131 @@
     {#if summary}<span class="text-neutral-300">Selected {summary.objects} entries · {metricLabel(summary.value)} · {percent.format(summary.percent)}%{mode === 'peak' ? ` · tick ${summary.tick}` : ''}</span>{/if}
     <span class="ml-auto text-xs text-neutral-400" title="A chunk with at least one recorded block or entity tick">Ticked chunks</span>
     <span class="h-2 w-20 rounded" style="background:linear-gradient(to right,hsl(120 62% 46%),hsl(60 62% 46%),hsl(20 62% 46%))"></span>
-    <span class="text-xs text-neutral-400">0 — {metricLabel(maximum)}</span>
+    <span class="text-xs text-neutral-400">0 — {legacyScale || parentSize === undefined
+      ? metricLabel(cellColors.maximum) : `Max in ${mapNames[sizeIndex + 1].toLowerCase()}`}</span>
     {#if stateLayers && telemetry.available}<span class="text-xs text-neutral-400">State tick {layerTick}{!layerStatus.available ? ' · unavailable' : ''}</span>{/if}
   </div>
-  {#key data.profile}
-    {#if coverage}
-      <details class="text-xs text-neutral-300">
-        <summary>Recording details{registryId ? ' · all IDs' : ''}</summary>
-        <div class="max-h-20 overflow-y-auto sm:max-h-[min(10rem,25dvh)]">
-          {#if coverage.count}
-            {#if period !== 'between'}
-              <p>{period === 'all' ? 'Server ticks + between-tick tasks' : 'Server ticks'}{locations?.scoped ? ' · scoped' : ''}
-                · Mapped {coveragePart(coverage.mapped, coverage.elapsed)}
-                {mappedRoles(coverage)}
-                {#if withinCoverage}
-                  · server {formatTime(withinCoverage.elapsed)} + tasks {formatTime(coverage.elapsed - withinCoverage.elapsed)}
+  {#if coverage}
+    <details class="text-xs text-neutral-300" bind:open={detailsOpen}>
+      <summary>Recording details{registryId ? ' · all IDs' : ''}</summary>
+      {#if detailsOpen}
+        <div class="my-1 max-h-[min(22rem,38dvh)] space-y-1 overflow-y-auto rounded-md border border-neutral-700 bg-neutral-900 px-2 py-2">
+          <DetailsSection title="Coverage">
+            {#if coverage.count}
+              {#if period !== 'between'}
+                <p>{period === 'all' ? 'Server ticks + between-tick tasks' : 'Server ticks'}{locations?.scoped ? ' · scoped' : ''}
+                  · Mapped {coveragePart(coverage.mapped, coverage.elapsed)}
+                  {mappedRoles(coverage)}
+                  {#if withinCoverage}
+                    · server {formatTime(withinCoverage.elapsed)} + tasks {formatTime(coverage.elapsed - withinCoverage.elapsed)}
+                  {/if}
+                  {#if coverage.partial} · includes partial work{/if}
+                </p>
+              {/if}
+              {#if period === 'between'}<p>Mapped {coveragePart(coverage.mapped, coverage.elapsed)}{mappedRoles(coverage)}</p>{/if}
+              <p>Target · XYZ {formatTime(coverage.exact)} · chunk only {formatTime(coverage.chunk)} · world {formatTime(coverage.world)}
+                · {locations?.scoped ? 'unresolved location or scope' : 'unknown location'} {formatTime(coverage.unknown)}
+                {#if coverage.outside} · outside scope {formatTime(coverage.outside)}{/if}
+              </p>
+            {:else}
+              <p>No measured {period === 'between' ? 'between-tick tasks' : period === 'tick' ? 'server ticks' : 'work'} in this view.</p>
+            {/if}
+            {#if gains?.length && outsideTicker}
+              <p>Outside entity and block-entity ticks · XYZ {formatTime(outsideTicker.xyz)} · chunk only {formatTime(outsideTicker.chunk)}</p>
+            {/if}
+            {#if locations?.cutoff}<p>Recording cut short · {locations.cutoff.replaceAll('_', ' ')}</p>{/if}
+            {#if locations?.uninstrumentedReceiverTypes || (locations?.lateClasses?.deferred && (locations.lateClasses.observed || locations.lateClasses.pendingAtStart || locations.lateClasses.overflow))}
+              <p>Work in newly discovered classes or handlers may be missing from this recording.</p>
+            {/if}
+            {#if locations?.phases?.handlerOverflow}<p>Some handler names were omitted at the identity limit.</p>{/if}
+            {#if period !== 'all' && locations?.phases?.handlers.some(handler => handlerWindow(handler) === undefined)}
+              <p>Handlers with an unknown period appear under All work.</p>
+            {/if}
+            {#if locations && !locations.phases}<p>Handler details were not recorded.</p>
+            {:else if locations?.phases && !handlers.length && coverage.count}<p>No handler details for this period.</p>{/if}
+            {#if betweenCoverage && (betweenCoverage.count || betweenCoverage.partial)}
+              <p>Between-tick tasks{locations?.scoped ? ' · scoped' : ''} · complete buckets
+                {#if betweenCoverage.elapsed > 0}
+                  · Mapped {coveragePart(betweenCoverage.mapped, betweenCoverage.elapsed)}
+                  · Target XYZ {formatTime(betweenCoverage.exact)}{mappedRoles(betweenCoverage)}
+                  · {betweenCoverage.count} {betweenCoverage.count === 1 ? 'tick' : 'ticks'} with task work
+                {:else}
+                  · no complete task time measured
                 {/if}
-                {#if coverage.partial} · includes partial work{/if}
+                {#if betweenCoverage.partial} · excluded {betweenCoverage.partial} partial {betweenCoverage.partial === 1 ? 'bucket' : 'buckets'}{/if}
               </p>
             {/if}
-            {#if period === 'between'}<p>Mapped {coveragePart(coverage.mapped, coverage.elapsed)}{mappedRoles(coverage)}</p>{/if}
-            <p>Target · XYZ {formatTime(coverage.exact)} · chunk only {formatTime(coverage.chunk)} · world {formatTime(coverage.world)}
-              · {locations?.scoped ? 'unresolved location or scope' : 'unknown location'} {formatTime(coverage.unknown)}
-              {#if coverage.outside} · outside scope {formatTime(coverage.outside)}{/if}
-            </p>
-          {:else}
-            <p>No measured {period === 'between' ? 'between-tick tasks' : period === 'tick' ? 'server ticks' : 'work'} in this view.</p>
-          {/if}
-          {#if gains?.length && outsideTicker}
-            <p>Outside entity and block-entity ticks · XYZ {formatTime(outsideTicker.xyz)} · chunk only {formatTime(outsideTicker.chunk)}</p>
-          {/if}
-          {#if locations?.cutoff}<p>Recording cut short · {locations.cutoff.replaceAll('_', ' ')}</p>{/if}
-          {#if locations?.uninstrumentedReceiverTypes || (locations?.lateClasses?.deferred && (locations.lateClasses.observed || locations.lateClasses.pendingAtStart || locations.lateClasses.overflow))}
-            <p>Work in newly discovered classes or handlers may be missing from this recording.</p>
-          {/if}
-          {#if locations?.phases?.handlerOverflow}<p>Some handler names were omitted at the identity limit.</p>{/if}
-          {#if period !== 'all' && locations?.phases?.handlers.some(handler => handlerWindow(handler) === undefined)}
-            <p>Handlers with an unknown period appear under All work.</p>
-          {/if}
-          {#if locations && !locations.phases}<p>Handler details were not recorded.</p>
-          {:else if locations?.phases && !handlers.length && coverage.count}<p>No handler details for this period.</p>{/if}
-          {#if betweenCoverage && (betweenCoverage.count || betweenCoverage.partial)}
-            <p>Between-tick tasks{locations?.scoped ? ' · scoped' : ''} · complete buckets
-              {#if betweenCoverage.elapsed > 0}
-                · Mapped {coveragePart(betweenCoverage.mapped, betweenCoverage.elapsed)}
-                · Target XYZ {formatTime(betweenCoverage.exact)}{mappedRoles(betweenCoverage)}
-                · {betweenCoverage.count} {betweenCoverage.count === 1 ? 'tick' : 'ticks'} with task work
-              {:else}
-                · no complete task time measured
+          </DetailsSection>
+          {#if selectedHandler && handlerCoverage}
+            <DetailsSection title={`Recorded work${registryId ? ' · all IDs' : ''} · ${formatTime(handlerCoverage.elapsed)}`}>
+              <p>Mapped {coveragePart(handlerCoverage.mapped, handlerCoverage.elapsed)}{mappedRoles(handlerCoverage)}</p>
+              <p>Target · XYZ {formatTime(handlerCoverage.exact)} · Chunk {formatTime(handlerCoverage.chunk)} · Dimension only {formatTime(handlerCoverage.world)}
+                · Unknown {formatTime(handlerCoverage.unknown)}{handlerCoverage.outside ? ` · Outside selection ${formatTime(handlerCoverage.outside)}` : ''}</p>
+              {#each knownWorlds as [world, totals]}
+                {#if totals.world}<p>Dimension {world} · {formatTime(totals.world)}</p>{/if}
+                {#if totals.context}<p>Execution context {world} · {formatTime(totals.context)}</p>{/if}
+              {/each}
+              {#if handlerCoverage.partial}<p>Includes partial recording.</p>{/if}
+              {#if selectedHandler.dispatchRoot}<p class="break-all">Dispatched by {selectedHandler.dispatchRoot}</p>{/if}
+              {#if selectedHandler.name && !selectedHandler.resolved}<p>Delegate method unavailable.</p>{/if}
+              {#if selectedHandler.sample.length}
+                <div class="max-h-28 overflow-auto">
+                  {#each selectedHandler.sample as frame}<p class="break-all font-mono">{frame}</p>{/each}
+                </div>
               {/if}
-              {#if betweenCoverage.partial} · excluded {betweenCoverage.partial} partial {betweenCoverage.partial === 1 ? 'bucket' : 'buckets'}{/if}
-            </p>
+            </DetailsSection>
+          {:else if handlerTotals.some(({totals}) => totals.unmapped > 0)}
+            <DetailsSection title={`Work without a map position${registryId ? ' · all IDs' : ''}`}>
+              <div class="max-h-40 overflow-auto">
+                {#each handlerTotals.filter(({totals}) => totals.unmapped > 0).sort((a,b) => b.totals.unmapped - a.totals.unmapped) as { handler, totals }}
+                  <p><button type="button" class="text-blue-300 text-left" on:click={() => setMapQuery({ work: locationHandlerKey(handler) })}>
+                    {locationHandlerLabel(handler)}</button> · {formatTime(totals.unmapped)}</p>
+                {/each}
+              </div>
+            </DetailsSection>
+          {/if}
+          {#if !selectedHandler && (locations?.logicalOwners?.length || locations?.logicalOwnerOverflow)}
+            <DetailsSection title={`Work by receiver instance · all dimensions${registryId ? ' · all IDs' : ''}`} bind:open={instancesOpen}>
+              {#if locations?.logicalOwnerOverflow}<p>Instance limit reached. Additional work is included in coverage.</p>{/if}
+              {#if receiverPages > 1}
+                <div class="mb-1 flex items-center gap-2">
+                  <button type="button" class="text-blue-300 disabled:text-neutral-600" disabled={currentReceiverPage === 0}
+                    on:click={() => receiverPage = currentReceiverPage - 1}>Previous</button>
+                  <span>{currentReceiverPage + 1} / {receiverPages}</span>
+                  <button type="button" class="text-blue-300 disabled:text-neutral-600" disabled={currentReceiverPage + 1 === receiverPages}
+                    on:click={() => receiverPage = currentReceiverPage + 1}>Next</button>
+                </div>
+              {/if}
+              {#key currentReceiverPage}
+              <div class="max-h-40 overflow-auto">
+                {#each visibleReceivers as { row, totals }}
+                  <p class="break-all"><strong>#{row.id} {row.type}</strong> · {formatTime(totals.elapsed)}
+                    · {row.contextDimension ? `Execution context ${row.contextDimension}` : row.targetDimension ?? (row.hostDimension ? 'Target dimension unknown' : 'Dimension unknown')}
+                    {#if row.hostDimension} · Located context in {row.hostDimension}{/if}
+                    · {row.betweenTicks ? 'Between ticks' : 'In tick'}</p>
+                  <p class="mb-1">Target · XYZ {formatTime(totals.exact)} · Chunk {formatTime(totals.chunk)}
+                    · Dimension only {formatTime(totals.world)} · Unknown {formatTime(totals.unknown)}
+                    {#if totals.outside} · Outside selection {formatTime(totals.outside)}{/if}
+                    {#if totals.caller} · Call source {formatTime(totals.caller)}{/if}
+                    {#if totals.host} · Located context {formatTime(totals.host)}{/if}
+                    {#if totals.partial} · Partial{/if}</p>
+                {:else}
+                  <p>No instance time in this period.</p>
+                {/each}
+              </div>
+              {/key}
+            </DetailsSection>
+          {/if}
+          {#if locations?.dispatchGroups?.length || locations?.dispatchGroupOverflow}
+            <DetailsSection title="Service invocations · entire recording">
+              <DispatchGroups rows={locations.dispatchGroups ?? []} managers={locations.dispatchManagers ?? []}
+                overflow={locations.dispatchGroupOverflow} {formatTime} showAnchor={showObservedDevice} clearAnchor={() => observedDevice = null} />
+            </DetailsSection>
           {/if}
         </div>
-      </details>
-    {/if}
-  {/key}
+      {/if}
+    </details>
+  {/if}
   <div bind:this={viewport} class="map-viewport" role="grid" tabindex="0" aria-label="Top-down heatmap" aria-rowcount="-1" aria-colcount="-1"
     aria-describedby="map-help" on:pointerdown={pointerdown} on:pointermove={pointermove} on:pointerup={pointerup}
     on:pointercancel={cancelGesture} on:lostpointercapture={lostCapture} on:pointerleave={pointerleave}
@@ -1153,8 +1186,9 @@
 </div>
 
 {#if tooltip && info && pointer}
-  <div role="tooltip" class="map-tooltip" style:left={`${Math.max(8, Math.min(pointer.x + 14, window.innerWidth - 336))}px`}
-    style:top={`${Math.max(8, Math.min(pointer.y + 14, window.innerHeight - 430))}px`}>
+  <div role="tooltip" class="map-tooltip" bind:offsetHeight={tooltipHeight} style:width={`${visibleTooltipWidth}px`}
+    style:left={`${Math.max(8, Math.min(pointer.x + 14, windowWidth - visibleTooltipWidth - 8))}px`}
+    style:top={`${Math.max(8, Math.min(pointer.y + 14, windowHeight - tooltipHeight - 8))}px`}>
     <strong>{selection.length ? 'Selection' : mapNames[mapSizes.indexOf(size)]}</strong>
     <p class="break-all text-neutral-300">{dimension}</p>
     {#each tooltipRects.slice(0, 4) as rect}<p>{rectLabel(rect)}</p>{/each}
@@ -1306,7 +1340,7 @@
   .map-viewport:active { cursor: grabbing; }
   .map-viewport:focus-visible { @apply outline outline-2 outline-offset-1 outline-neutral-300; }
   .device-marker { @apply pointer-events-none absolute h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white; box-shadow: 0 0 0 2px #171717; }
-  .map-tooltip { @apply pointer-events-none fixed z-40 w-80 max-w-[calc(100vw-1rem)] rounded-lg border border-neutral-600 bg-neutral-950/95 p-3 text-xs leading-relaxed text-neutral-100 shadow-xl; }
+  .map-tooltip { @apply pointer-events-none fixed z-40 rounded-lg border border-neutral-600 bg-neutral-950/95 p-3 text-xs leading-relaxed text-neutral-100 shadow-xl; }
   .map-menu { @apply fixed z-50 min-w-56 max-w-[calc(100vw-0.5rem)] overflow-y-auto rounded-lg border border-neutral-600 bg-neutral-950 p-1 text-sm shadow-xl; }
   .menu-action { @apply block w-full rounded px-3 py-2 text-left enabled:hover:bg-neutral-700 hover:bg-neutral-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-neutral-300 disabled:opacity-40; }
 </style>

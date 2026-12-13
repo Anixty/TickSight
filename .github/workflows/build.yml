@@ -99,7 +99,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: web/public
-          key: ticksight-web-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.tree }}-${{ hashFiles('.github/workflows/build.yml') }}
+          key: ticksight-web-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.tree }}-${{ hashFiles('.github/workflows/build.yml', 'gradle.properties') }}
       - name: Set up Node.js
         if: steps.viewer.outputs.cache-hit != 'true'
         uses: actions/setup-node@v7
